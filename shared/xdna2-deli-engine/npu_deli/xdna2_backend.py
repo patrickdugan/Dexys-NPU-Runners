@@ -15,7 +15,12 @@ DEFAULT_FLM_DIR = Path(
         str(Path.home() / "flm-bin" / "extracted"),
     )
 )
-DEFAULT_BRIDGE_DLL = Path(__file__).resolve().parent.parent / "native" / "build" / "xdna2_deli_npu.dll"
+DEFAULT_BRIDGE_DLL = Path(
+    os.environ.get(
+        "NPU_DELI_BRIDGE_DLL",
+        str(Path(__file__).resolve().parent.parent / "native" / "build" / "xdna2_deli_npu.dll"),
+    )
+)
 
 
 class Xdna2U8Buffer:

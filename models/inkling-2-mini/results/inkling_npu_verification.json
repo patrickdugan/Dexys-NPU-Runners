@@ -1,0 +1,46 @@
+{
+  "model": "thinkingmachines/Inkling-2-Mini",
+  "gguf_quant": "UD-Q4_K_M",
+  "architecture": "inkling2_loop",
+  "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
+  "gpu_vram_used_mib": 0,
+  "startup_seconds": 0.38,
+  "per_shape_npu_cosine": {
+    "blk.0.attn_q.weight_Q8_0": 0.996701,
+    "blk.0.attn_k.weight_Q8_0": 0.996610,
+    "blk.0.attn_v.weight_Q8_0": 0.996669,
+    "blk.0.attn_output.weight_Q8_0": 0.996693,
+    "blk.0.attn_gate.weight_Q8_0": 0.996871,
+    "blk.0.attn_rel.weight_Q8_0": 0.996670,
+    "blk.0.ffn_gate_up_exps_NVFP4": 0.996653,
+    "blk.0.ffn_down_exps_NVFP4": 0.996804,
+    "blk.20.ffn_gate_up_exps_Q5_K": 0.997251,
+    "blk.20.ffn_down_exps_Q8_0": 0.996790
+  },
+  "prompt": "The capital of France is",
+  "tokens": [371, 151451, 149879, 151194, 149884],
+  "llama_cpp_top5_ids": [152717, 167815, 149881, 149876, 145038],
+  "cpu_fp32_top5_ids": [152717, 167815, 149881, 149876, 145038],
+  "npu_passes3_top5_ids": [152717, 149881, 167815, 149878, 149876],
+  "npu_passes1_top1_id": 152717,
+  "full_model_npu_vs_fp32_logit_cosine": 0.997505,
+  "timing_seconds": {
+    "prelude_cold_npu": 69.22,
+    "passes3_cold_npu": 241.51,
+    "passes1_warm_prelude_replay_npu": 19.29,
+    "passes3_warm_prelude_replay_npu": 22.50
+  },
+  "npu_dispatches": {
+    "cold_pass_dequant": 2532,
+    "cold_pass_mm": 2532,
+    "total_mm": 5532,
+    "total_dequant": 5532
+  },
+  "deli_hook_resid_post_sites_captured": 48,
+  "expert_lru_cache": {
+    "dense_bos": 144,
+    "expert_bos": 1508,
+    "expert_cache_hits": 3380,
+    "expert_cache_misses": 1508
+  }
+}
