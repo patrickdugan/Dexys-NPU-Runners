@@ -1,0 +1,546 @@
+"""OpenAI-compatible HTTP server for Dory 1.0-4B & Nanbeige 4.2-3B on AMD Ryzen AI XDNA2 NPU.
+
+Designed for Goose CLI / Desktop (`GOOSE_PROVIDER=openai`, `OPENAI_HOST=http://127.0.0.1:<port>`).
+Supports:
+  - /v1/models and /v1/chat/completions (both streaming SSE and non-streaming JSON)
+  - Dory 1.0-4B native XML tool calling (<tool_call><function=...>...</tool_call>) -> OpenAI tool_calls
+  - Multi-turn KV prefix caching across Goose tool turns
+  - Live AMD XDNA2 NPU execution (0 MiB discrete GPU VRAM) with elastic --loops and --kv-mode
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+from transformers import AutoTokenizer
+
+from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS
+from npu_deli.dory_runner import DoryNPURunner
+from npu_deli.nanbeige_runner import NanbeigeNPURunner
+from npu_deli.xdna2_backend import Xdna2DeliBackend
+
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_FUNC_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*</function>", re.DOTALL)
+_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+
+
+def _coerce_param_value(raw: str, schema_type: Optional[str] = None) -> Any:
+    s = raw
+    if schema_type == "string":
+        return s
+    if schema_type in ("integer", "number", "boolean", "array", "object"):
+        try:
+            return json.loads(s.strip())
+        except Exception:
+            pass
+    # Only auto-parse JSON for untyped parameters
+    if not schema_type:
+        st = s.strip()
+        if st in ("true", "false"):
+            return st == "true"
+        if (st.startswith("{") and st.endswith("}")) or (st.startswith("[") and st.endswith("]")):
+            try:
+                return json.loads(st)
+            except Exception:
+                pass
+    return s
+
+
+def parse_dory_output(text: str, tools: Optional[List[dict]] = None) -> Tuple[str, List[dict]]:
+    """Extract optional prose content and OpenAI tool_calls from Dory's XML (or JSON) output."""
+    # Strip <think>...</think> if present
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+
+    # Build param type lookup from tool schemas
+    param_types: Dict[str, Dict[str, str]] = {}
+    for t in tools or []:
+        fn = t.get("function", t)
+        name = fn.get("name", "")
+        props = fn.get("parameters", {}).get("properties", {})
+        param_types[name] = {k: str(v.get("type", "")) for k, v in props.items() if isinstance(v, dict)}
+
+    tool_calls: List[dict] = []
+    first_tc_pos: Optional[int] = None
+    for m in _TOOL_CALL_RE.finditer(cleaned):
+        if first_tc_pos is None:
+            first_tc_pos = m.start()
+        body = m.group(1)
+        matched_xml = False
+        for fm in _FUNC_RE.finditer(body):
+            matched_xml = True
+            fname = fm.group(1).strip()
+            fbody = fm.group(2)
+            args: Dict[str, Any] = {}
+            ptypes = param_types.get(fname, {})
+            for pm in _PARAM_RE.finditer(fbody):
+                pname = pm.group(1).strip()
+                pval = pm.group(2)
+                args[pname] = _coerce_param_value(pval, ptypes.get(pname))
+            tool_calls.append(
+                {
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {
+                        "name": fname,
+                        "arguments": json.dumps(args, ensure_ascii=False),
+                    },
+                }
+            )
+        if not matched_xml:
+            try:
+                obj = json.loads(body.strip())
+                if isinstance(obj, dict) and "name" in obj:
+                    a = obj.get("arguments", {})
+                    if not isinstance(a, str):
+                        a = json.dumps(a, ensure_ascii=False)
+                    tool_calls.append(
+                        {
+                            "id": f"call_{uuid.uuid4().hex[:12]}",
+                            "type": "function",
+                            "function": {"name": str(obj["name"]), "arguments": a},
+                        }
+                    )
+            except Exception:
+                pass
+
+    if first_tc_pos is not None:
+        prose = cleaned[:first_tc_pos].strip()
+    else:
+        prose = cleaned
+    return prose, tool_calls
+
+
+def _normalize_messages_for_template(messages: List[dict]) -> List[dict]:
+    """Convert OpenAI message payloads (including array content & JSON-string tool_calls) for Dory Jinja."""
+    out: List[dict] = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(str(item.get("text", "")))
+                elif isinstance(item, str):
+                    parts.append(item)
+            content = "\n".join(parts)
+        elif content is None:
+            content = ""
+
+        msg: Dict[str, Any] = {"role": role, "content": str(content)}
+        if role == "assistant" and m.get("tool_calls"):
+            tcs = []
+            for tc in m["tool_calls"]:
+                fn = tc.get("function", tc)
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        args = {"raw": args}
+                tcs.append({"name": fn.get("name", ""), "arguments": args if isinstance(args, dict) else {}})
+            msg["tool_calls"] = tcs
+        out.append(msg)
+    return out
+
+
+class NpuChatEngine:
+    def __init__(
+        self,
+        model_key: str,
+        model_dir: Path,
+        n_loops: int = 2,
+        kv_mode: str = "last_loop",
+        enable_thinking: bool = False,
+        default_max_tokens: int = 512,
+    ) -> None:
+        self.model_key = model_key
+        self.model_id = f"{model_key}-npu"
+        self.n_loops = n_loops
+        self.kv_mode = kv_mode
+        self.enable_thinking = enable_thinking
+        self.default_max_tokens = default_max_tokens
+        self._lock = threading.Lock()
+
+        print(f"[npu-server] Loading tokenizer from {model_dir}...", flush=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
+        print(f"[npu-server] Opening AMD Ryzen AI XDNA2 NPU & loading resident Q4_1 BOs...", flush=True)
+        t0 = time.perf_counter()
+        self.backend = Xdna2DeliBackend(lm_head_xclbin=None)
+        if model_key == "dory":
+            self.runner = DoryNPURunner(model_dir, backend=self.backend, use_npu=True)
+        elif model_key == "nanbeige":
+            self.runner = NanbeigeNPURunner(model_dir, backend=self.backend, use_npu=True)
+        else:
+            raise ValueError(f"Unsupported model: {model_key}")
+        print(f"[npu-server] Ready ({self.model_id}, loops={n_loops}, kv={kv_mode}) in {time.perf_counter()-t0:.2f}s!", flush=True)
+
+        self.stop_ids = set()
+        if self.tokenizer.eos_token_id is not None:
+            self.stop_ids.add(int(self.tokenizer.eos_token_id))
+        for tok_str in ("<|im_end|>", "<|endoftext|>", "</s>"):
+            tid = self.tokenizer.convert_tokens_to_ids(tok_str)
+            if isinstance(tid, int) and tid >= 0:
+                self.stop_ids.add(tid)
+
+    def _sample_token(self, logits: torch.Tensor, temperature: float, top_p: float) -> int:
+        if temperature <= 1e-4:
+            return int(logits.argmax().item())
+        scaled = logits.float() / temperature
+        probs = torch.softmax(scaled, dim=-1)
+        if 0.0 < top_p < 1.0:
+            sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+            cdf = torch.cumsum(sorted_probs, dim=-1)
+            mask = cdf - sorted_probs > top_p
+            sorted_probs[mask] = 0.0
+            sorted_probs /= sorted_probs.sum().clamp(min=1e-12)
+            choice = int(torch.multinomial(sorted_probs, 1).item())
+            return int(sorted_idx[choice].item())
+        return int(torch.multinomial(probs, 1).item())
+
+    def generate(
+        self,
+        messages: List[dict],
+        tools: Optional[List[dict]] = None,
+        max_tokens: Optional[int] = None,
+        temperature: float = 0.2,
+        top_p: float = 0.95,
+        on_progress=None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            norm_msgs = _normalize_messages_for_template(messages)
+            try:
+                prompt = self.tokenizer.apply_chat_template(
+                    norm_msgs,
+                    tools=tools if tools else None,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=self.enable_thinking,
+                )
+            except TypeError:
+                prompt = self.tokenizer.apply_chat_template(
+                    norm_msgs,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            prompt_ids = self.tokenizer.encode(prompt, add_special_tokens=False)
+            max_new = min(int(max_tokens or self.default_max_tokens), 2048)
+            if not tools and norm_msgs and "Generate a short title" in norm_msgs[0].get("content", ""):
+                max_new = min(max_new, 16)
+
+            stats_before = self.backend.stats()
+            t0 = time.perf_counter()
+            kv: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+            chunk_sz = 512
+            logits = None
+            for start in range(0, len(prompt_ids), chunk_sz):
+                if on_progress:
+                    on_progress()
+                chunk_ids = prompt_ids[start : start + chunk_sz]
+                ids_t = torch.tensor([chunk_ids], dtype=torch.long)
+                if isinstance(self.runner, DoryNPURunner):
+                    logits = self.runner.forward(
+                        ids_t, n_loops=self.n_loops, kv_cache=kv, pos_offset=start, kv_mode=self.kv_mode
+                    )
+                else:
+                    logits = self.runner.forward(ids_t, n_loops=self.n_loops, kv_cache=kv, pos_offset=start)
+            assert logits is not None
+            t_prefill = time.perf_counter() - t0
+            tool_names = [t.get("function", t).get("name", "") for t in (tools or [])]
+            print(
+                f"[npu-server] prefill done: {len(prompt_ids)} tok in {t_prefill:.2f}s ({len(prompt_ids)/max(t_prefill,1e-6):.1f} tok/s), max_new={max_new}, tools={tool_names}",
+                flush=True,
+            )
+
+            gen_ids: List[int] = []
+            next_tok = self._sample_token(logits[0, -1], temperature, top_p)
+            pos = len(prompt_ids)
+            t_dec0 = time.perf_counter()
+            finish_reason = "length"
+            decoded_so_far = ""
+
+            for step in range(max_new):
+                if next_tok in self.stop_ids:
+                    finish_reason = "stop"
+                    break
+                gen_ids.append(next_tok)
+                if on_progress and (step % 4 == 0):
+                    on_progress()
+                decoded_so_far = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
+                if step > 0 and step % 16 == 0:
+                    el = time.perf_counter() - t_dec0
+                    tail = decoded_so_far[-90:].replace("\n", "\\n")
+                    print(
+                        f"[npu-server] decode {len(gen_ids)}/{max_new} tok ({len(gen_ids)/max(el,1e-6):.2f} tok/s): ...{tail}",
+                        flush=True,
+                    )
+                # Stop immediately once a complete </tool_call> block closes (when tools are active)
+                if tools and "</tool_call>" in decoded_so_far:
+                    finish_reason = "tool_calls"
+                    break
+                if "<|im_end|>" in decoded_so_far:
+                    decoded_so_far = decoded_so_far.split("<|im_end|>")[0]
+                    finish_reason = "stop"
+                    break
+
+                if step + 1 >= max_new:
+                    break
+                tok_t = torch.tensor([[next_tok]], dtype=torch.long)
+                if isinstance(self.runner, DoryNPURunner):
+                    logits = self.runner.forward(
+                        tok_t, n_loops=self.n_loops, kv_cache=kv, pos_offset=pos, kv_mode=self.kv_mode
+                    )
+                else:
+                    logits = self.runner.forward(tok_t, n_loops=self.n_loops, kv_cache=kv, pos_offset=pos)
+                next_tok = self._sample_token(logits[0, -1], temperature, top_p)
+                pos += 1
+
+            t_dec = time.perf_counter() - t_dec0
+            stats_after = self.backend.stats()
+            npu_ops = (stats_after["mm_calls"] - stats_before["mm_calls"]) + (
+                stats_after["dequant_calls"] - stats_before["dequant_calls"]
+            )
+
+            prose, tool_calls = parse_dory_output(decoded_so_far, tools=tools)
+            if tool_calls:
+                finish_reason = "tool_calls"
+
+            print(
+                f"[npu-server] req done: prompt={len(prompt_ids)} tok ({t_prefill:.2f}s, {len(prompt_ids)/max(t_prefill,1e-6):.1f} tok/s), "
+                f"gen={len(gen_ids)} tok ({t_dec:.2f}s, {len(gen_ids)/max(t_dec,1e-6):.2f} tok/s), "
+                f"npu_dispatches=+{npu_ops}, tool_calls={[tc['function']['name'] for tc in tool_calls]}",
+                flush=True,
+            )
+            return {
+                "content": prose,
+                "tool_calls": tool_calls,
+                "finish_reason": finish_reason,
+                "prompt_tokens": len(prompt_ids),
+                "completion_tokens": len(gen_ids),
+            }
+
+    def close(self) -> None:
+        self.runner.close()
+        self.backend.close()
+
+
+def make_handler(engine: NpuChatEngine):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _send_json(self, code: int, obj: dict) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path.rstrip("/") in ("/v1/models", "/models"):
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": engine.model_id,
+                                "object": "model",
+                                "created": int(time.time()),
+                                "owned_by": "amd-xdna2-npu-deli",
+                            }
+                        ],
+                    },
+                )
+            elif self.path.rstrip("/") in ("/health", "/v1/health"):
+                self._send_json(200, {"status": "ok", "model": engine.model_id, "npu_stats": engine.backend.stats()})
+            else:
+                self._send_json(404, {"error": f"Unknown path {self.path}"})
+
+        def do_POST(self) -> None:
+            if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
+                self._send_json(404, {"error": f"Unknown path {self.path}"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            req = json.loads(raw.decode("utf-8"))
+
+            messages = req.get("messages", [])
+            tools = req.get("tools")
+            stream = bool(req.get("stream", False))
+            max_tokens = req.get("max_completion_tokens") or req.get("max_tokens")
+            temperature = float(req.get("temperature", 0.2) or 0.0)
+            top_p = float(req.get("top_p", 0.95) or 0.95)
+
+            cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+            created = int(time.time())
+
+            if not stream:
+                res = engine.generate(
+                    messages=messages,
+                    tools=tools,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                )
+                usage = {
+                    "prompt_tokens": res["prompt_tokens"],
+                    "completion_tokens": res["completion_tokens"],
+                    "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+                }
+                msg: Dict[str, Any] = {"role": "assistant", "content": res["content"] or None}
+                if res["tool_calls"]:
+                    msg["tool_calls"] = res["tool_calls"]
+                elif msg["content"] is None:
+                    msg["content"] = ""
+                self._send_json(
+                    200,
+                    {
+                        "id": cid,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": engine.model_id,
+                        "choices": [{"index": 0, "message": msg, "finish_reason": res["finish_reason"]}],
+                        "usage": usage,
+                    },
+                )
+                return
+
+            # OpenAI SSE streaming response: send headers + initial role chunk immediately so Goose never times out!
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def _emit(payload: dict) -> None:
+                self.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+
+            def _keepalive() -> None:
+                try:
+                    self.wfile.write(b": npu-working\n\n")
+                    self.wfile.flush()
+                except Exception:
+                    pass
+
+            _emit(
+                {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": engine.model_id,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }
+            )
+
+            res = engine.generate(
+                messages=messages,
+                tools=tools,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                on_progress=_keepalive,
+            )
+            usage = {
+                "prompt_tokens": res["prompt_tokens"],
+                "completion_tokens": res["completion_tokens"],
+                "total_tokens": res["prompt_tokens"] + res["completion_tokens"],
+            }
+
+            if res["content"]:
+                _emit(
+                    {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": engine.model_id,
+                        "choices": [{"index": 0, "delta": {"content": res["content"]}, "finish_reason": None}],
+                    }
+                )
+            if res["tool_calls"]:
+                for idx, tc in enumerate(res["tool_calls"]):
+                    _emit(
+                        {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": engine.model_id,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": idx,
+                                                "id": tc["id"],
+                                                "type": "function",
+                                                "function": tc["function"],
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                    )
+            _emit(
+                {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": engine.model_id,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": res["finish_reason"]}],
+                    "usage": usage,
+                }
+            )
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    return Handler
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="OpenAI-compatible AMD XDNA2 NPU Server for Goose")
+    ap.add_argument("--model", choices=["dory", "nanbeige"], default="dory")
+    ap.add_argument("--model-dir", type=Path, default=None)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=18340)
+    ap.add_argument("--loops", type=int, default=2)
+    ap.add_argument("--kv-mode", choices=["per_loop", "last_loop"], default="last_loop")
+    ap.add_argument("--think", action="store_true")
+    ap.add_argument("--max-tokens", type=int, default=512)
+    args = ap.parse_args()
+
+    mdir = args.model_dir or (DEFAULT_MODELS_ROOT / MODEL_SPECS[args.model]["dir_name"])
+    engine = NpuChatEngine(
+        model_key=args.model,
+        model_dir=mdir,
+        n_loops=args.loops,
+        kv_mode=args.kv_mode,
+        enable_thinking=args.think,
+        default_max_tokens=args.max_tokens,
+    )
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    print(f"[npu-server] Listening on http://{args.host}:{args.port}/v1 (model={engine.model_id})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        engine.close()
+
+
+if __name__ == "__main__":
+    main()

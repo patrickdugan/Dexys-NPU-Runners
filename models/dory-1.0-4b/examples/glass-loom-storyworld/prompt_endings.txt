@@ -1,0 +1,5 @@
+Call your `write` tool ONCE with `path="endings.json"` and `content` set to a compact single-line JSON array of 3 endings for our noir sci-fi storyworld "The Glass Loom" (featuring Detective Aris Thorne, the Silent Weaver, the Glass Archivist, and the Fogged Glass Ledger `item_1`):
+1. `ending_1` (standard tragic/vault ending when complying with the Weaver)
+2. `ending_2` (standard bittersweet ending when walking away or destroying the ledger)
+3. `ending_3` (hidden true ending, include `"requires":{"min_trust":2,"item":"item_1"}` — Detective Thorne uses the Fogged Glass Ledger and earned trust to expose the Weaver's origin and free the city's memories)
+Each ending object has keys `id`, `title`, `text` (1-2 sentences each), plus `requires` on `ending_3`. Call `write` immediately with no preamble.

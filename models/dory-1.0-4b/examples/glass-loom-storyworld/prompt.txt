@@ -1,0 +1,10 @@
+Call your `write` tool ONCE with `path="storyworld.json"` and `content` set to compact single-line (minified, no extra whitespace) valid JSON for an original sci-fi/noir mystery symbolic storyworld titled "The Glass Loom".
+Include these top-level keys:
+- `title`, `premise`, `start_encounter`
+- `characters` (3 characters with `id`, `name`, `role`, `trust`, `suspicion`)
+- `locations` (3 locations with `id`, `name`, `atmosphere`)
+- `items` (3 items with `id`, `name`, `clue` boolean)
+- `norms` (2 social norms with `id`, `rule`, `penalty`)
+- `encounters` (4 branching encounters, each with `id`, `location`, `text`, `choices` array of 2 choices; each choice has `label`, `deltas` like `{"trust":1,"suspicion":-1}`, optional `add_item`, and `next` pointing to another encounter id or an ending id)
+- `endings` (3 distinct endings with `id`, `title`, `text`, and for the 1 hidden ending add `"requires":{"min_trust":2,"item":"<clue_item_id>"}`)
+Call `write` immediately with no preamble. After writing, reply in 1 short sentence summarizing what you built.

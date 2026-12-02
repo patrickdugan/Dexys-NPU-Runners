@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "npu-deli-runner"
+version = "0.1.0"
+description = "ANE-inspired Deli-Sliced AMD XDNA2 NPU Runner & BPD MechInterp Suite for Dory and Nanbeige Looped Transformers"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.4",
+    "transformers>=5.0",
+    "requests>=2.31",
+]
+
+[project.scripts]
+npu-deli = "npu_deli.cli:main"

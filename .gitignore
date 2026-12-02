@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+*.dll
+*.lib
+*.obj
+*.exp
+*.pdb
+*.bin
+*.gguf
+*.safetensors
+*.pt
+flm-bin/
+.venv/

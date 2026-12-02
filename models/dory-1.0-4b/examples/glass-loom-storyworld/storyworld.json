@@ -1,0 +1,241 @@
+{
+  "title": "The Glass Loom",
+  "premise": "A noir detective must unravel a murder in a city where memories are woven into glass, while a silent weaver watches from the shadows. The detective must recover a clue to expose the truth before the city forgets him.",
+  "authored_by": "NVIDIA-Nemotron-Labs-Dory1.0-4B (AMD Ryzen AI XDNA2 NPU via Goose 1.53.0)",
+  "start_encounter": "encounter_1",
+  "characters": [
+    {
+      "id": "char_1",
+      "name": "Detective Aris Thorne",
+      "role": "Detective",
+      "trust": 7,
+      "suspicion": 2
+    },
+    {
+      "id": "char_2",
+      "name": "Silent Weaver",
+      "role": "Mystery",
+      "trust": 1,
+      "suspicion": 6
+    },
+    {
+      "id": "char_3",
+      "name": "The Glass Archivist",
+      "role": "Guide",
+      "trust": 3,
+      "suspicion": 3
+    }
+  ],
+  "locations": [
+    {
+      "id": "loc_1",
+      "name": "The Glass Atelier",
+      "atmosphere": "Cold, oppressive, smelling of ozone and old paper"
+    },
+    {
+      "id": "loc_2",
+      "name": "The Neon Bazaar",
+      "atmosphere": "Chaotic, loud, flickering neon signs promise false hope"
+    },
+    {
+      "id": "loc_3",
+      "name": "The Memory Vault",
+      "atmosphere": "Quiet, dusty, time feels unsteady"
+    }
+  ],
+  "items": [
+    {
+      "id": "item_1",
+      "name": "Fogged Glass Ledger",
+      "clue": true
+    },
+    {
+      "id": "item_2",
+      "name": "Woven Threads",
+      "clue": false
+    },
+    {
+      "id": "item_3",
+      "name": "Broken Compass",
+      "clue": false
+    }
+  ],
+  "norms": [
+    {
+      "id": "norm_1",
+      "rule": "Never speak of the weaver in public",
+      "penalty": 5
+    },
+    {
+      "id": "norm_2",
+      "rule": "Keep your memories private",
+      "penalty": 3
+    }
+  ],
+  "encounters": [
+    {
+      "id": "encounter_1",
+      "location": "loc_1",
+      "text": "Detective Aris Thorne stands in the Glass Atelier, a workshop where memories are spun into fragile glass. A dead man lies on a workbench, his eyes open. The Silent Weaver watches from the shadows, her voice a whisper in the wind. You must decide what to do next.",
+      "choices": [
+        {
+          "label": "Search the dead man for clues",
+          "deltas": {"trust": 1, "suspicion": -1},
+          "next": "encounter_2"
+        },
+        {
+          "label": "Confront the Weaver directly",
+          "deltas": {"trust": -1, "suspicion": 1},
+          "next": "encounter_3"
+        }
+      ]
+    },
+    {
+      "id": "encounter_2",
+      "location": "loc_2",
+      "text": "The Neon Bazaar is loud and chaotic. A woman sells you a memory vial for a price. You find the Fogged Glass Ledger hidden in a crate. The Weaver is not here, but the bazaar feels like it is watching you.",
+      "choices": [
+        {
+          "label": "Buy the memory vial",
+          "deltas": {"trust": 1, "suspicion": -1},
+          "add_item": "item_1",
+          "next": "encounter_4"
+        },
+        {
+          "label": "Leave the bazaar without buying",
+          "deltas": {"trust": 0, "suspicion": 0},
+          "next": "encounter_5"
+        }
+      ]
+    },
+    {
+      "id": "encounter_3",
+      "location": "loc_3",
+      "text": "You confront the Silent Weaver in the Memory Vault. She reveals she knows where the truth lies but demands you surrender your memory of her. The Glass Archivist stands silently behind you, holding a broken compass.",
+      "choices": [
+        {
+          "label": "Surrender your memory to the Weaver",
+          "deltas": {"trust": -2, "suspicion": 2},
+          "next": "encounter_6"
+        },
+        {
+          "label": "Surrender your memory to the Archivist",
+          "deltas": {"trust": 1, "suspicion": 0},
+          "add_item": "item_3",
+          "next": "encounter_7"
+        }
+      ]
+    },
+    {
+      "id": "encounter_4",
+      "location": "loc_1",
+      "text": "You possess the Fogged Glass Ledger. The Atelier is quiet now, but the Weaver's shadow still moves. You must decide whether to trust the ledger's contents or destroy it.",
+      "choices": [
+        {
+          "label": "Trust the ledger's contents",
+          "deltas": {"trust": 1, "suspicion": -1},
+          "next": "encounter_8"
+        },
+        {
+          "label": "Destroy the ledger",
+          "deltas": {"trust": 0, "suspicion": 0},
+          "next": "ending_2"
+        }
+      ]
+    },
+    {
+      "id": "encounter_5",
+      "location": "loc_2",
+      "text": "You leave the Bazaar without buying. The woman who sold you the vial watches you with pity. You realize the city remembers you, even if you do not.",
+      "choices": [
+        {
+          "label": "Seek the Weaver in the Memory Vault",
+          "deltas": {"trust": 0, "suspicion": 0},
+          "next": "encounter_3"
+        },
+        {
+          "label": "Return to the Atelier and collect the woven threads",
+          "deltas": {"trust": 0, "suspicion": 0},
+          "add_item": "item_2",
+          "next": "ending_2"
+        }
+      ]
+    },
+    {
+      "id": "encounter_6",
+      "location": "loc_3",
+      "text": "The Weaver demands your memory of her. If you comply, she reveals the truth but locks you in the Vault forever. If you refuse, she vanishes, but the Archivist takes your trust.",
+      "choices": [
+        {
+          "label": "Comply with the Weaver",
+          "deltas": {"trust": -3, "suspicion": 1},
+          "next": "ending_1"
+        },
+        {
+          "label": "Refuse the Weaver",
+          "deltas": {"trust": 1, "suspicion": 1},
+          "add_item": "item_3",
+          "next": "encounter_7"
+        }
+      ]
+    },
+    {
+      "id": "encounter_7",
+      "location": "loc_3",
+      "text": "The Archivist takes your trust but gives you the broken compass. You now understand the city's secret: every memory is a thread in a larger tapestry.",
+      "choices": [
+        {
+          "label": "Use the compass to find the truth",
+          "deltas": {"trust": 1, "suspicion": 0},
+          "next": "encounter_8"
+        },
+        {
+          "label": "Ignore the compass and leave",
+          "deltas": {"trust": 0, "suspicion": 0},
+          "next": "ending_2"
+        }
+      ]
+    },
+    {
+      "id": "encounter_8",
+      "location": "loc_1",
+      "text": "The ledger reveals the Weaver is a ghost of a previous detective. You must decide if she is a warning or a guide.",
+      "choices": [
+        {
+          "label": "She is a warning",
+          "deltas": {"trust": -1, "suspicion": 1},
+          "next": "ending_1"
+        },
+        {
+          "label": "She is a guide — expose her origin and break the loom",
+          "deltas": {"trust": 1, "suspicion": -1},
+          "next": "ending_3"
+        }
+      ]
+    }
+  ],
+  "endings": [
+    {
+      "id": "ending_1",
+      "title": "The Vault of Whispers",
+      "text": "You followed the Weaver's invitation into the Vault of Whispers. The air tastes of copper and old paper. You found the Silent Weaver waiting, her eyes like polished glass. She offered you a choice: surrender your memories to her loom, or let the city forget you ever existed. You chose to comply. The Weaver took your voice and your past, leaving you hollow and silent. The vault door sealed shut, and the last sound you heard was the click of a glass lock.",
+      "requires": {}
+    },
+    {
+      "id": "ending_2",
+      "title": "Walking Away",
+      "text": "You found the Weaver's ledger in the ruins of the district. Instead of confronting her, you walked away with the ledger in your coat. The Fogged Glass Ledger holds the city's memories, but you chose to keep them hidden. The Weaver watches from the fog, but you are free. The ledger is yours to keep, and the city's secrets remain buried beneath the fog.",
+      "requires": {}
+    },
+    {
+      "id": "ending_3",
+      "title": "The Weaver's Origin Exposed",
+      "text": "You used the Fogged Glass Ledger to expose the Weaver's true origin. With the ledger's trust, you revealed that the Silent Weaver is a construct of the city's collective guilt. The memories were freed, and the city's forgotten souls were restored. The Weaver wept glass tears, confessing she was never human but a guardian of guilt. You used the ledger's power to break her loom, freeing the city's memories. The Weaver was unmade, and the fog lifted to reveal a world reborn.",
+      "requires": {
+        "min_trust": 2,
+        "item": "item_1"
+      },
+      "fallback": "ending_2"
+    }
+  ]
+}
