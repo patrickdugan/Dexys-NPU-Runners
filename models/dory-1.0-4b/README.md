@@ -18,8 +18,11 @@ $env:NPU_DELI_MODELS_DIR = "C:\path\to\npu-models"
 # Convert BF16 checkpoint -> resident Q4_1 NPU checkpoint
 python -m npu_deli.cli convert --model dory
 
-# Serve OpenAI /v1/chat/completions for Goose
-python -u -m npu_deli.openai_server --model dory --host 127.0.0.1 --port 18340 --loops 1 --kv-mode last_loop --max-tokens 1400
+# Serve OpenAI /v1/chat/completions for Goose (default: --mode fast = 0.22 CPU cores, pure RAM + XDNA2 NPU!)
+python -u -m npu_deli.openai_server --model dory --mode fast --host 127.0.0.1 --port 18340 --loops 1 --kv-mode last_loop --max-tokens 1400
+
+# Or run with full deli-sliced mechinterp hooks:
+python -u -m npu_deli.openai_server --model dory --mode mechinterp --host 127.0.0.1 --port 18340 --loops 2
 ```
 
 ### Play the Dory-Authored Storyworld

@@ -12,6 +12,13 @@ AMD Ryzen AI XDNA2 (Strix Point, `aie2p`, 32 cores) local NPU runners, converter
 | [`models/inkling-2-mini/`](models/inkling-2-mini/) | **Inkling-2-Mini ("Inky Mini")** (`128×1.8B` MoE + 3-loop `inkling2_loop`) | GGUF reader (`Q8_0` + `MXFP4` experts) + XDNA2 deli-sliced NPU adapter with `K`-aligned padding & MoE expert dispatch |
 | [`shared/xdna2-deli-engine/`](shared/xdna2-deli-engine/) | **Shared XDNA2 Deli Engine** | Plain-C MSVC bridge (`xdna2_deli_npu.cpp`), Python ctypes XRT driver, Q4_1 quantizer/reorderer, deli hook bus, OpenAI/Goose HTTP server |
 
+## Execution Modes
+
+| Mode | Flag | Target Workload | Host CPU Usage (Measured on Dory 1.0-4B) |
+|---|---|---|---|
+| **Fast / Non-Mechinterp** | `--mode fast` (default in `openai_server.py`) / `fast_npu.py` | Pure RAM + AMD XDNA2 NPU inference (no deli-slicing hooks, fused C++ multi-projection partial BO sync, `1` passive host thread; native fused FLM xclbins for Bonsai & Inkling-2-Mini) | **`0.22` CPU cores** on decode (**18× lower**), **`0.58` CPU cores** on prefill (**7.6× lower**), **`0 MiB` GPU VRAM** |
+| **Mechinterp / Deli-Sliced** | `--mode mechinterp` / `fast_mode=False` | BPD probing, activation patching, loop-depth & steering sweeps with `DeliHookBus` at every projection boundary | `3.95–4.43` CPU cores (multi-thread PyTorch hooks), **`0 MiB` GPU VRAM** |
+
 ## Quick Setup
 
 1. Install AMD Ryzen AI / XRT NPU drivers (`xrt_coreutil.dll`) and FastFlowLM signed AIE2P xclbins (`FLM_DIR` / `NPU_DELI_FLM_DIR`).

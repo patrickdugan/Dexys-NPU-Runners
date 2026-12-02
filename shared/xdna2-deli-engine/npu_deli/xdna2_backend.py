@@ -4,9 +4,29 @@ from __future__ import annotations
 import ctypes
 import os
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Sequence, Tuple
 import numpy as np
 import torch
+
+
+def configure_low_cpu_host(threads: int = 1) -> None:
+    """Disable PyTorch/OpenMP multi-core spin-waiting for non-mechinterp pure NPU+RAM execution.
+
+    In deli-sliced mechinterp mode, PyTorch defaults to all physical CPU cores (e.g., 8 threads)
+    which spin-wait between NPU dispatches. Locking host glue to 1 passive thread drops CPU
+    utilization from ~8 active cores down to a single low-utilization control thread.
+    """
+    os.environ["OMP_NUM_THREADS"] = str(threads)
+    os.environ["MKL_NUM_THREADS"] = str(threads)
+    os.environ["OMP_WAIT_POLICY"] = "PASSIVE"
+    try:
+        torch.set_num_threads(threads)
+    except Exception:
+        pass
+    try:
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
 
 
 DEFAULT_FLM_DIR = Path(
@@ -178,6 +198,23 @@ class Xdna2DeliBackend:
         ]
         d.xdna2_run_gemv_q4_1.restype = ctypes.c_int
 
+        d.xdna2_run_q4_1_multi_fast.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        d.xdna2_run_q4_1_multi_fast.restype = ctypes.c_int
+
         d.xdna2_get_stats.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint64),
@@ -201,6 +238,56 @@ class Xdna2DeliBackend:
             setattr(self, attr, buf)
         return buf
 
+    def linear_multi_fast(
+        self,
+        x: torch.Tensor,
+        projections: Sequence[Tuple[Xdna2U8Buffer, int, int]],
+        K: int,
+    ) -> List[torch.Tensor]:
+        """Non-mechinterp fused C++ dispatch for 1+ projections sharing the same input X[M, K].
+
+        Each item in `projections` is `(w_reordered_bo, N, act_mode)`.
+        Copies and partial-syncs X[M, K] ONCE (only M*K*2 bytes), runs all dequant+mm dispatches
+        back-to-back in native C++, and partial-syncs outputs directly into contiguous BF16 tensors
+        with zero intermediate NumPy copies.
+        """
+        assert x.ndim == 2 and x.shape[1] == K
+        M = x.shape[0]
+        M_pad = ((M + 255) // 256) * 256
+        n_proj = len(projections)
+        max_N = max(p[1] for p in projections)
+
+        w_bf16 = self._ensure_scratch("_scratch_w_bf16", max_N * K)
+        a_bf16 = self._ensure_scratch("_scratch_a_bf16", M_pad * K)
+        c_bf16 = self._ensure_scratch("_scratch_c_bf16", M_pad * max_N)
+
+        x_bf = x.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        outputs = [torch.empty((M, N), dtype=torch.bfloat16) for _, N, _ in projections]
+
+        N_arr = (ctypes.c_uint32 * n_proj)(*(N for _, N, _ in projections))
+        act_arr = (ctypes.c_int * n_proj)(*(act for _, _, act in projections))
+        y_ptrs = (ctypes.c_void_p * n_proj)(*(t.data_ptr() for t in outputs))
+        w_bos = (ctypes.c_void_p * n_proj)(*(bo.handle for bo, _, _ in projections))
+
+        rc = self._dll.xdna2_run_q4_1_multi_fast(
+            self._ctx,
+            M,
+            M_pad,
+            K,
+            n_proj,
+            N_arr,
+            act_arr,
+            ctypes.c_void_p(x_bf.data_ptr()),
+            y_ptrs,
+            w_bos,
+            w_bf16.handle,
+            a_bf16.handle,
+            c_bf16.handle,
+        )
+        if rc != 0:
+            raise RuntimeError(f"xdna2_run_q4_1_multi_fast failed with status {rc}")
+        return outputs
+
     def linear_batched_q4_1(
         self,
         x: torch.Tensor,
@@ -209,30 +296,8 @@ class Xdna2DeliBackend:
         N: int,
         act_mode: int = 0,
     ) -> torch.Tensor:
-        """Run Y[M, N] = act(X[M, K] @ dequant(W_q4_1[N, K])^T) on AMD XDNA2 NPU.
-
-        Pads M to a multiple of 256 (mm.xclbin tile height = 4*64 = 256) and chunks if needed.
-        Requires K % 512 == 0 and N % 128 == 0.
-        """
-        assert x.ndim == 2 and x.shape[1] == K
-        M = x.shape[0]
-        M_pad = ((M + 255) // 256) * 256
-
-        w_bf16 = self._ensure_scratch("_scratch_w_bf16", N * K)
-        rc = self._dll.xdna2_run_dequant_q4_1(self._ctx, K, N, w_bf16.handle, w_reordered_bo.handle)
-        if rc != 0:
-            raise RuntimeError(f"xdna2_run_dequant_q4_1 failed with status {rc}")
-
-        a_bf16 = self._ensure_scratch("_scratch_a_bf16", M_pad * K)
-        c_bf16 = self._ensure_scratch("_scratch_c_bf16", M_pad * N)
-
-        a_bf16.write_tensor_rows(x, M_pad * K)
-
-        rc = self._dll.xdna2_run_gemm_bf16(self._ctx, M_pad, K, N, act_mode, c_bf16.handle, a_bf16.handle, w_bf16.handle)
-        if rc != 0:
-            raise RuntimeError(f"xdna2_run_gemm_bf16 failed with status {rc}")
-
-        return c_bf16.read_tensor_rows(M, N)
+        """Run Y[M, N] = act(X[M, K] @ dequant(W_q4_1[N, K])^T) on AMD XDNA2 NPU."""
+        return self.linear_multi_fast(x, [(w_reordered_bo, N, act_mode)], K)[0]
 
     def linear_gemv_q4_1(
         self,

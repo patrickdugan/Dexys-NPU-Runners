@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from npu_deli.deli_hooks import DeliHookBus, SliceSite
 from npu_deli.weights import DeliWeightStore
-from npu_deli.xdna2_backend import Xdna2DeliBackend
+from npu_deli.xdna2_backend import Xdna2DeliBackend, configure_low_cpu_host
 
 
 def _l2_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -48,9 +48,13 @@ class DoryNPURunner:
         model_dir: Path,
         backend: Optional[Xdna2DeliBackend] = None,
         use_npu: bool = True,
+        fast_mode: bool = False,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.use_npu = use_npu and (backend is not None)
+        self.fast_mode = fast_mode
+        if self.fast_mode:
+            configure_low_cpu_host(1)
         self.store = DeliWeightStore(model_dir, backend=backend if self.use_npu else None, preload_npu_bos=self.use_npu)
         cfg = self.store.config
 
@@ -106,6 +110,7 @@ class DoryNPURunner:
         use_npu: Optional[bool] = None,
     ) -> torch.Tensor:
         npu = self.use_npu if use_npu is None else use_npu
+        active_hooks = None if self.fast_mode else hooks
         B, S, H = h.shape
         sc = self.store.scalars
         pfx = f"model.layers.{layer_idx}"
@@ -114,14 +119,20 @@ class DoryNPURunner:
 
         # Pre-attention L2Norm
         h = _l2_norm(h)
-        if hooks is not None:
-            h = hooks.emit(SliceSite(stage, layer_idx, loop_idx, "resid_pre"), h)
+        if active_hooks is not None:
+            h = active_hooks.emit(SliceSite(stage, layer_idx, loop_idx, "resid_pre"), h)
 
-        # 4 deli-sliced NPU projections for Attention
-        q = self.store.linear(h, f"{pfx}.self_attn.q_proj.weight", act_mode=0, use_npu=npu)
-        k = self.store.linear(h, f"{pfx}.self_attn.k_proj.weight", act_mode=0, use_npu=npu)
-        v = self.store.linear(h, f"{pfx}.self_attn.v_proj.weight", act_mode=0, use_npu=npu)
-        g = self.store.linear(h, f"{pfx}.self_attn.gate_proj.weight", act_mode=0, use_npu=npu)
+        # 4 NPU projections for Attention (fused single-input sync in non-mechinterp fast mode)
+        q, k, v, g = self.store.linear_multi(
+            h,
+            [
+                f"{pfx}.self_attn.q_proj.weight",
+                f"{pfx}.self_attn.k_proj.weight",
+                f"{pfx}.self_attn.v_proj.weight",
+                f"{pfx}.self_attn.gate_proj.weight",
+            ],
+            use_npu=npu,
+        )
 
         q = _l2_norm(q.view(B, S, self.num_heads, self.head_dim)).transpose(1, 2)  # [B, Hq, S, D]
         k = _l2_norm(k.view(B, S, self.num_kv_heads, self.head_dim)).transpose(1, 2)
@@ -182,8 +193,8 @@ class DoryNPURunner:
         attn_out = _l2_norm((attn_out * gate_mult).to(torch.bfloat16))
         attn_out = self.store.linear(attn_out, f"{pfx}.self_attn.o_proj.weight", act_mode=0, use_npu=npu)
         attn_out = _l2_norm(attn_out)
-        if hooks is not None:
-            attn_out = hooks.emit(SliceSite(stage, layer_idx, loop_idx, "attn_out"), attn_out)
+        if active_hooks is not None:
+            attn_out = active_hooks.emit(SliceSite(stage, layer_idx, loop_idx, "attn_out"), attn_out)
 
         # nGPT hypersphere interpolation
         attn_rate = (sc[f"{pfx}.lambda_1"] * self.lambda_scale).abs()
@@ -191,25 +202,28 @@ class DoryNPURunner:
 
         # Pre-MLP L2Norm
         h = _l2_norm(h)
-        if hooks is not None:
-            h = hooks.emit(SliceSite(stage, layer_idx, loop_idx, "resid_mid"), h)
+        if active_hooks is not None:
+            h = active_hooks.emit(SliceSite(stage, layer_idx, loop_idx, "resid_mid"), h)
 
-        # 3 deli-sliced NPU projections for MLP (note suv_gate applied BEFORE SiLU!)
-        gate = self.store.linear(h, f"{pfx}.mlp.gate_proj.weight", act_mode=0, use_npu=npu).float()
-        up = self.store.linear(h, f"{pfx}.mlp.up_proj.weight", act_mode=0, use_npu=npu).float()
-        gate = gate * (sc[f"{pfx}.mlp.suv_gate"] * self.suv_scale)
-        up = up * (sc[f"{pfx}.mlp.suv_up"] * self.suv_scale)
+        # Fused single-input NPU projections for MLP gate & up (note suv_gate applied BEFORE SiLU!)
+        gate_bf, up_bf = self.store.linear_multi(
+            h,
+            [f"{pfx}.mlp.gate_proj.weight", f"{pfx}.mlp.up_proj.weight"],
+            use_npu=npu,
+        )
+        gate = gate_bf.float() * (sc[f"{pfx}.mlp.suv_gate"] * self.suv_scale)
+        up = up_bf.float() * (sc[f"{pfx}.mlp.suv_up"] * self.suv_scale)
         mlp_in = _l2_norm((F.silu(gate) * up).to(torch.bfloat16))
         mlp_out = self.store.linear(mlp_in, f"{pfx}.mlp.down_proj.weight", act_mode=0, use_npu=npu)
         mlp_out = _l2_norm(mlp_out)
-        if hooks is not None:
-            mlp_out = hooks.emit(SliceSite(stage, layer_idx, loop_idx, "mlp_out"), mlp_out)
+        if active_hooks is not None:
+            mlp_out = active_hooks.emit(SliceSite(stage, layer_idx, loop_idx, "mlp_out"), mlp_out)
 
         mlp_rate = (sc[f"{pfx}.lambda_2"] * self.lambda_scale).abs()
         h = (h.float() + mlp_rate * (mlp_out.float() - h.float())).to(torch.bfloat16)
 
-        if hooks is not None:
-            h = hooks.emit(SliceSite(stage, layer_idx, loop_idx, "resid_post"), h)
+        if active_hooks is not None:
+            h = active_hooks.emit(SliceSite(stage, layer_idx, loop_idx, "resid_post"), h)
         return h
 
     @torch.no_grad()

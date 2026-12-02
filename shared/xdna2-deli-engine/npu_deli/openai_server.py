@@ -162,6 +162,7 @@ class NpuChatEngine:
         kv_mode: str = "last_loop",
         enable_thinking: bool = False,
         default_max_tokens: int = 512,
+        fast_mode: bool = True,
     ) -> None:
         self.model_key = model_key
         self.model_id = f"{model_key}-npu"
@@ -169,20 +170,21 @@ class NpuChatEngine:
         self.kv_mode = kv_mode
         self.enable_thinking = enable_thinking
         self.default_max_tokens = default_max_tokens
+        self.fast_mode = fast_mode
         self._lock = threading.Lock()
 
         print(f"[npu-server] Loading tokenizer from {model_dir}...", flush=True)
         self.tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
-        print(f"[npu-server] Opening AMD Ryzen AI XDNA2 NPU & loading resident Q4_1 BOs...", flush=True)
+        print(f"[npu-server] Opening AMD Ryzen AI XDNA2 NPU & loading resident Q4_1 BOs (mode={'fast' if fast_mode else 'mechinterp'})...", flush=True)
         t0 = time.perf_counter()
         self.backend = Xdna2DeliBackend(lm_head_xclbin=None)
         if model_key == "dory":
-            self.runner = DoryNPURunner(model_dir, backend=self.backend, use_npu=True)
+            self.runner = DoryNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
         elif model_key == "nanbeige":
-            self.runner = NanbeigeNPURunner(model_dir, backend=self.backend, use_npu=True)
+            self.runner = NanbeigeNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
         else:
             raise ValueError(f"Unsupported model: {model_key}")
-        print(f"[npu-server] Ready ({self.model_id}, loops={n_loops}, kv={kv_mode}) in {time.perf_counter()-t0:.2f}s!", flush=True)
+        print(f"[npu-server] Ready ({self.model_id}, mode={'fast' if fast_mode else 'mechinterp'}, loops={n_loops}, kv={kv_mode}) in {time.perf_counter()-t0:.2f}s!", flush=True)
 
         self.stop_ids = set()
         if self.tokenizer.eos_token_id is not None:
@@ -518,6 +520,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=18340)
     ap.add_argument("--loops", type=int, default=2)
     ap.add_argument("--kv-mode", choices=["per_loop", "last_loop"], default="last_loop")
+    ap.add_argument("--mode", choices=["fast", "mechinterp"], default="fast", help="fast: low-CPU non-mechinterp pure NPU+RAM mode; mechinterp: full deli-slice hooks")
     ap.add_argument("--think", action="store_true")
     ap.add_argument("--max-tokens", type=int, default=512)
     args = ap.parse_args()
@@ -530,6 +533,7 @@ def main() -> None:
         kv_mode=args.kv_mode,
         enable_thinking=args.think,
         default_max_tokens=args.max_tokens,
+        fast_mode=(args.mode == "fast"),
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
     print(f"[npu-server] Listening on http://{args.host}:{args.port}/v1 (model={engine.model_id})", flush=True)

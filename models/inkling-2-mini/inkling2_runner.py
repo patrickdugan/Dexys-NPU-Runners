@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from npu_deli.deli_hooks import DeliHookBus, SliceSite
-from npu_deli.xdna2_backend import Xdna2DeliBackend
+from npu_deli.xdna2_backend import Xdna2DeliBackend, configure_low_cpu_host
 
 from inkling_npu_store import InklingNpuWeightStore
 
@@ -68,9 +68,14 @@ class Inkling2NPURunner:
         max_cached_experts: int = 512,
         cache_lm_head_npu: bool = False,
         load_vocab: bool = False,
+        fast_mode: bool = False,
+        disk_cache_dir: Optional[Path] = None,
     ) -> None:
         self.gguf_path = Path(gguf_path)
         self.use_npu = use_npu and (backend is not None)
+        self.fast_mode = fast_mode
+        if self.fast_mode:
+            configure_low_cpu_host(1)
         self.store = InklingNpuWeightStore(
             gguf_path=self.gguf_path,
             backend=backend if self.use_npu else None,
@@ -78,6 +83,7 @@ class Inkling2NPURunner:
             max_cached_experts=max_cached_experts,
             cache_lm_head_npu=cache_lm_head_npu,
             load_vocab=load_vocab,
+            disk_cache_dir=disk_cache_dir,
         )
         kv = self.store.gguf.kv
         arch = kv.get("general.architecture", "inkling2_loop")
@@ -244,12 +250,13 @@ class Inkling2NPURunner:
         use_npu: Optional[bool] = None,
     ) -> torch.Tensor:
         npu = self.use_npu if use_npu is None else use_npu
+        active_hooks = None if self.fast_mode else hooks
         T, H = cur.shape
         is_swa = self.is_swa_pattern[ip]
         pfx = f"blk.{ip}"
 
-        if hooks is not None:
-            cur = hooks.emit(SliceSite(stage, ip, loop_idx, "resid_pre"), cur.unsqueeze(0)).squeeze(0)
+        if active_hooks is not None:
+            cur = active_hooks.emit(SliceSite(stage, ip, loop_idx, "resid_pre"), cur.unsqueeze(0)).squeeze(0)
 
         inp_sa = cur
 
@@ -285,11 +292,27 @@ class Inkling2NPURunner:
             in_k = _rms_norm(in_k, self.store.get_small_fp32(f"{pfx}.attn_k_inp_norm.weight"), self.rms_eps)
             in_v = _rms_norm(in_v, self.store.get_small_fp32(f"{pfx}.attn_v_inp_norm.weight"), self.rms_eps)
 
-        # 4. Self-Attention projections (dispatched on AMD XDNA2 NPU!)
-        q_raw = self.store.linear_dense(in_q, f"{pfx}.attn_q.weight", use_npu=npu)
-        k_raw = self.store.linear_dense(in_k, f"{pfx}.attn_k.weight", use_npu=npu)
-        v_raw = self.store.linear_dense(in_v, f"{pfx}.attn_v.weight", use_npu=npu)
-        r_raw = self.store.linear_dense(in_q, f"{pfx}.attn_rel.weight", use_npu=npu)
+        # 4. Self-Attention projections (fused single-input sync on AMD XDNA2 NPU!)
+        if in_q is in_k and in_q is in_v:
+            q_raw, k_raw, v_raw, r_raw, gate_raw = self.store.linear_dense_multi(
+                in_q,
+                [
+                    f"{pfx}.attn_q.weight",
+                    f"{pfx}.attn_k.weight",
+                    f"{pfx}.attn_v.weight",
+                    f"{pfx}.attn_rel.weight",
+                    f"{pfx}.attn_gate.weight",
+                ],
+                use_npu=npu,
+            )
+        else:
+            q_raw, r_raw, gate_raw = self.store.linear_dense_multi(
+                in_q,
+                [f"{pfx}.attn_q.weight", f"{pfx}.attn_rel.weight", f"{pfx}.attn_gate.weight"],
+                use_npu=npu,
+            )
+            k_raw = self.store.linear_dense(in_k, f"{pfx}.attn_k.weight", use_npu=npu)
+            v_raw = self.store.linear_dense(in_v, f"{pfx}.attn_v.weight", use_npu=npu)
 
         k_dyn = None if is_swa else F.linear(in_k, self.store.get_small_fp32(f"{pfx}.attn_k_conv_proj.weight"))
         v_dyn = None if is_swa else F.linear(in_v, self.store.get_small_fp32(f"{pfx}.attn_v_conv_proj.weight"))
@@ -355,14 +378,13 @@ class Inkling2NPURunner:
         attn_w = F.softmax(torch.cat([scores, zero_col], dim=-1), dim=-1)[..., :-1]
         attn_out = torch.einsum("hqk,khd->qhd", attn_w, v_rep).reshape(T, self.n_heads * self.head_dim)
 
-        # Output gate + wo (NPU) + attn_post_conv
-        gate_raw = self.store.linear_dense(in_q, f"{pfx}.attn_gate.weight", use_npu=npu)
+        # Output gate (precomputed in fused Q/Rel/Gate NPU call above) + wo (NPU) + attn_post_conv
         attn_out = attn_out * torch.sigmoid(gate_raw)
         wo_out = self.store.linear_dense(attn_out, f"{pfx}.attn_output.weight", use_npu=npu)
         cur = self._convolve(wo_out, self.store.get_small_fp32(f"{pfx}.attn_post_conv.weight"), None, cache, (il, "attn_post"))
 
-        if hooks is not None:
-            cur = hooks.emit(SliceSite(stage, ip, loop_idx, "attn_out"), cur.unsqueeze(0)).squeeze(0)
+        if active_hooks is not None:
+            cur = active_hooks.emit(SliceSite(stage, ip, loop_idx, "attn_out"), cur.unsqueeze(0)).squeeze(0)
 
         # 5. Block Attention Residual stream boundary
         if ip % self.attn_res_block_size == 0:
@@ -380,12 +402,12 @@ class Inkling2NPURunner:
         cur = self._run_moe(cur, ip, use_npu=npu)
         cur = self._convolve(cur, self.store.get_small_fp32(f"{pfx}.ffn_post_conv.weight"), None, cache, (il, "ffn_post"))
 
-        if hooks is not None:
-            cur = hooks.emit(SliceSite(stage, ip, loop_idx, "ffn_out"), cur.unsqueeze(0)).squeeze(0)
+        if active_hooks is not None:
+            cur = active_hooks.emit(SliceSite(stage, ip, loop_idx, "ffn_out"), cur.unsqueeze(0)).squeeze(0)
 
         cur = ffn_inp + cur
-        if hooks is not None:
-            cur = hooks.emit(SliceSite(stage, ip, loop_idx, "resid_post"), cur.unsqueeze(0)).squeeze(0)
+        if active_hooks is not None:
+            cur = active_hooks.emit(SliceSite(stage, ip, loop_idx, "resid_post"), cur.unsqueeze(0)).squeeze(0)
         return cur
 
     def _compute_tau(self, seq_len: int, pos_offset: int) -> torch.Tensor:

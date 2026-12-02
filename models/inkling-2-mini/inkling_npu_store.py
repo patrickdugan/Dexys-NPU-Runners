@@ -10,8 +10,9 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -45,12 +46,16 @@ class InklingNpuWeightStore:
         max_cached_experts: int = 512,
         cache_lm_head_npu: bool = False,
         load_vocab: bool = False,
+        disk_cache_dir: Optional[Path] = None,
     ) -> None:
         self.gguf = InklingGGUF(gguf_path, load_vocab=load_vocab)
         self.backend = backend
         self.use_npu = use_npu and (backend is not None)
         self.max_cached_experts = max_cached_experts
         self.cache_lm_head_npu = cache_lm_head_npu
+        self.disk_cache_dir = Path(disk_cache_dir) if disk_cache_dir is not None else None
+        if self.disk_cache_dir is not None:
+            self.disk_cache_dir.mkdir(parents=True, exist_ok=True)
 
         # Cached small F32/BF16 tensors (norms, convs, loop controllers, router, clip, rel_bias)
         self._small_fp32: Dict[str, torch.Tensor] = {}
@@ -86,21 +91,54 @@ class InklingNpuWeightStore:
         rows = self.gguf.read_rows_fp32("token_embd.weight", flat_ids)
         return rows.reshape(*orig, -1)
 
-    def _pack_to_npu_entry(self, w_fp32: torch.Tensor) -> _NpuMatrixEntry:
+    def _pack_to_npu_entry(self, w_fp32: torch.Tensor, cache_key: Optional[str] = None) -> _NpuMatrixEntry:
         """Pad [N, K] -> [N_pad, K_pad], quantize Q4_1, reorder for dequant.xclbin, upload to XRT BO."""
         assert self.backend is not None
         N, K = w_fp32.shape
         N_pad = _align_up(N, 128)
         K_pad = _align_up(K, 512)
-        if N_pad != N or K_pad != K:
-            w_pad = F.pad(w_fp32, (0, K_pad - K, 0, N_pad - N))
+        cache_file = (self.disk_cache_dir / f"{cache_key}.q41") if (self.disk_cache_dir and cache_key) else None
+        if cache_file is not None and cache_file.exists():
+            reordered = np.fromfile(cache_file, dtype=np.uint8)
         else:
-            w_pad = w_fp32
-        blocks, _ = pack_q4_1_nx(w_pad)
-        reordered = reorder_q4_1_for_dequant(blocks)
+            if N_pad != N or K_pad != K:
+                w_pad = F.pad(w_fp32, (0, K_pad - K, 0, N_pad - N))
+            else:
+                w_pad = w_fp32
+            blocks, _ = pack_q4_1_nx(w_pad)
+            reordered = reorder_q4_1_for_dequant(blocks)
+            if cache_file is not None:
+                reordered.tofile(cache_file)
         bo = self.backend.alloc_u8(reordered.size)
         bo.copy_from(reordered)
         return _NpuMatrixEntry(bo=bo, N=N, K=K, N_pad=N_pad, K_pad=K_pad)
+
+    def _get_or_load_dense_entry(self, name: str) -> _NpuMatrixEntry:
+        entry = self._dense_bos.get(name)
+        if entry is None:
+            w = self.gguf.read_tensor_fp32(name)
+            entry = self._pack_to_npu_entry(w, cache_key=name.replace(".", "_"))
+            self._dense_bos[name] = entry
+        return entry
+
+    def linear_dense_multi(self, x: torch.Tensor, names: List[str], use_npu: Optional[bool] = None) -> List[torch.Tensor]:
+        """Fused C++ multi-projection dispatch for dense projections sharing input X (syncs X ONCE)."""
+        npu = self.use_npu if use_npu is None else use_npu
+        if npu and self.backend is not None:
+            entries = [self._get_or_load_dense_entry(n) for n in names]
+            K = entries[0].K
+            K_pad = entries[0].K_pad
+            orig_shape = x.shape
+            x2d = x.reshape(-1, K).to(torch.bfloat16)
+            if K_pad != K:
+                x2d = F.pad(x2d, (0, K_pad - K))
+            projs = [(e.bo, e.N_pad, 0) for e in entries]
+            outs = self.backend.linear_multi_fast(x2d, projs, K_pad)
+            return [
+                (y[:, : e.N] if e.N_pad != e.N else y).reshape(*orig_shape[:-1], e.N).float()
+                for y, e in zip(outs, entries)
+            ]
+        return [self.linear_dense(x, n, use_npu=False) for n in names]
 
     def _dispatch_npu(self, x: torch.Tensor, entry: _NpuMatrixEntry, act_mode: int = 0) -> torch.Tensor:
         assert self.backend is not None
@@ -119,11 +157,7 @@ class InklingNpuWeightStore:
         """Execute a 2D dense projection Y = X @ W^T on AMD XDNA2 NPU (or exact FP32 CPU ref)."""
         npu = self.use_npu if use_npu is None else use_npu
         if npu and self.backend is not None:
-            entry = self._dense_bos.get(name)
-            if entry is None:
-                w = self.gguf.read_tensor_fp32(name)
-                entry = self._pack_to_npu_entry(w)
-                self._dense_bos[name] = entry
+            entry = self._get_or_load_dense_entry(name)
             return self._dispatch_npu(x, entry)
 
         w = self._cpu_dense.get(name)
@@ -154,7 +188,8 @@ class InklingNpuWeightStore:
                     _, old = self._expert_bos.popitem(last=False)
                     old.bo.close()
                 w = self.gguf.read_expert_fp32(name, expert_idx)
-                entry = self._pack_to_npu_entry(w)
+                ck = f"{name.replace('.', '_')}_e{expert_idx}"
+                entry = self._pack_to_npu_entry(w, cache_key=ck)
                 self._expert_bos[key] = entry
             return self._dispatch_npu(x, entry)
 

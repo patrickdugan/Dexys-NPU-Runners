@@ -137,8 +137,30 @@ class DeliWeightStore:
             y2d = y2d.to(torch.bfloat16)
         return y2d.reshape(*orig_shape[:-1], N)
 
+    def linear_multi(
+        self,
+        x: torch.Tensor,
+        names: list[str],
+        act_modes: Optional[list[int]] = None,
+        use_npu: bool = True,
+    ) -> list[torch.Tensor]:
+        """Fused non-mechinterp dispatch for multiple projections sharing input X (syncs X ONCE)."""
+        orig_shape = x.shape
+        K = orig_shape[-1]
+        x2d = x.reshape(-1, K)
+        acts = act_modes if act_modes is not None else [0] * len(names)
+        if use_npu and self.backend is not None:
+            projs = []
+            for name, act in zip(names, acts):
+                N, K_w = self.manifest["q4_matrices"][name]["shape"]
+                assert K == K_w, f"{name}: input K={K} != weight K={K_w}"
+                projs.append((self._q4_bos[name], N, act))
+            outs = self.backend.linear_multi_fast(x2d, projs, K)
+            return [y.reshape(*orig_shape[:-1], y.shape[-1]) for y in outs]
+        return [self.linear(x, name, act_mode=act, use_npu=False) for name, act in zip(names, acts)]
+
     def lm_head(self, x: torch.Tensor, use_npu: bool = True) -> torch.Tensor:
-        """Execute chunked deli-sliced lm_head projection on AMD XDNA2 NPU (or CPU ref) -> FP32 [..., vocab]."""
+        """Execute chunked lm_head projection on AMD XDNA2 NPU (single input sync!) or CPU ref -> FP32 [..., vocab]."""
         orig_shape = x.shape
         K = orig_shape[-1]
         x2d = x.reshape(-1, K)
@@ -148,8 +170,9 @@ class DeliWeightStore:
 
         out = torch.empty((M, N), dtype=torch.float32)
         if use_npu and self.backend is not None:
-            for r0, nr, bo in self._lm_head_chunks:
-                y_chunk = self.backend.linear_batched_q4_1(x2d, bo, K, nr, act_mode=0)
+            projs = [(bo, nr, 0) for _, nr, bo in self._lm_head_chunks]
+            chunks = self.backend.linear_multi_fast(x2d, projs, K)
+            for (r0, nr, _), y_chunk in zip(self._lm_head_chunks, chunks):
                 out[:, r0 : r0 + nr] = y_chunk.float()
         else:
             chunk = 8192

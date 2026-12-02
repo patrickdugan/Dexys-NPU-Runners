@@ -23,7 +23,19 @@ Verified against official `llama.cpp` (`inkling2_loop`) on `"The capital of Fran
 - **Full 48-layer live AMD XDNA2 NPU logit cosine vs FP32 ref:** **`0.997505`** (`0 MiB` GPU VRAM, `11,064` total NPU kernel dispatches across cold + warm runs, `48/48` `resid_post` deli-hook captures)
 - **Live NPU top-1 prediction:** **`' Paris'` (`152717`)** at both full `passes=3` (`22.50s` warm replay from prelude) and elastic `passes=1` (`19.29s` warm replay from prelude).
 
-## Usage
+## Non-Mechinterp Pure RAM + NPU Fast Mode ([`fast_npu.py`](fast_npu.py))
+
+```powershell
+# Option A: 100% fused AMD-signed Inkling-2-Mini-NPU2 xclbins via FastFlowLM (~1-3% CPU, 0 MiB GPU VRAM)
+$env:NPU_DELI_FLM_DIR = "C:\path\to\flm\extracted"
+python fast_npu.py --backend flm --serve --port 52625
+
+# Option B: Direct local GGUF low-CPU non-mechinterp mode (1 passive CPU thread, fused 5-way NPU QKV/Rel/Gate, optional disk Q4_1 cache)
+$env:NPU_DELI_BRIDGE_DLL = "..\..\shared\xdna2-deli-engine\native\build\xdna2_deli_npu.dll"
+python fast_npu.py --backend gguf-fast --gguf "C:\path\to\Inkling-2-Mini-UD-Q4_K_M.gguf" --cache-dir .\q41_cache
+```
+
+## Mechinterp / Verification Usage
 
 ```powershell
 $env:NPU_DELI_FLM_DIR = "C:\path\to\flm\extracted"

@@ -94,6 +94,7 @@ class bo {
 public:
     __declspec(dllimport) ~bo();
     __declspec(dllimport) void sync(xclBOSyncDirection dir);
+    __declspec(dllimport) void sync(xclBOSyncDirection dir, size_t size, size_t offset);
 };
 
 class run {
@@ -123,6 +124,12 @@ public:
     xrt::bo& bo() { return *bo_; }
     void sync_to_device() { if (bo_) bo_->sync(XCL_BO_SYNC_BO_TO_DEVICE); }
     void sync_from_device() { if (bo_) bo_->sync(XCL_BO_SYNC_BO_FROM_DEVICE); }
+    void sync_to_device_range(size_t nbytes, size_t offset = 0) {
+        if (bo_) bo_->sync(XCL_BO_SYNC_BO_TO_DEVICE, nbytes, offset);
+    }
+    void sync_from_device_range(size_t nbytes, size_t offset = 0) {
+        if (bo_) bo_->sync(XCL_BO_SYNC_BO_FROM_DEVICE, nbytes, offset);
+    }
 };
 
 template <typename T>
@@ -547,6 +554,67 @@ __declspec(dllexport) int xdna2_run_gemv_q4_1(
         return (st == ERT_CMD_STATE_COMPLETED) ? 0 : static_cast<int>(st);
     } catch (const std::exception& e) {
         std::cerr << "[xdna2_run_gemv_q4_1] exception: " << e.what() << std::endl;
+        return -1;
+    }
+}
+
+__declspec(dllexport) int xdna2_run_q4_1_multi_fast(
+    void* handle,
+    uint32_t M,
+    uint32_t M_pad,
+    uint32_t K,
+    uint32_t n_proj,
+    const uint32_t* N_arr,
+    const int* act_modes,
+    const uint16_t* x_bf16_in,
+    uint16_t* const* y_bf16_outs,
+    void* const* qw_in_bos,
+    void* w_scratch_bf16,
+    void* a_scratch_bf16,
+    void* c_scratch_bf16
+) {
+    // Non-mechinterp fast path: copy & partial-sync input X[M, K] ONCE, then dispatch all n_proj
+    // (dequant -> gemm -> partial sync_from -> memcpy Y[M, N]) inside a single native C++ call.
+    try {
+        auto* ctx = static_cast<DeliNpuContext*>(handle);
+        auto& w_out = *static_cast<buffer<bf16>*>(w_scratch_bf16);
+        auto& a_buf = *static_cast<buffer<bf16>*>(a_scratch_bf16);
+        auto& c_buf = *static_cast<buffer<bf16>*>(c_scratch_bf16);
+
+        const size_t x_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t);
+        std::memcpy(a_buf.data(), x_bf16_in, x_bytes);
+        a_buf.sync_to_device_range(x_bytes, 0);
+
+        for (uint32_t i = 0; i < n_proj; ++i) {
+            const uint32_t N = N_arr[i];
+            const int act_mode = act_modes[i];
+            auto& qw_in = *static_cast<buffer<uint8_t>*>(qw_in_bos[i]);
+
+            auto* dq_app = get_or_build_dequant_app(ctx, K, N);
+            {
+                xrt::run r_dq = dq_app->create_run(w_out, qw_in);
+                r_dq.start();
+                ert_cmd_state st = r_dq.wait(std::chrono::milliseconds(30000));
+                ctx->dequant_calls++;
+                if (st != ERT_CMD_STATE_COMPLETED) return static_cast<int>(st);
+            }
+
+            auto* mm_app = get_or_build_mm_app(ctx, M_pad, K, N, act_mode);
+            {
+                xrt::run r_mm = mm_app->create_run(c_buf, a_buf, w_out);
+                r_mm.start();
+                ert_cmd_state st = r_mm.wait(std::chrono::milliseconds(30000));
+                ctx->mm_calls++;
+                if (st != ERT_CMD_STATE_COMPLETED) return static_cast<int>(st);
+            }
+
+            const size_t y_bytes = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(uint16_t);
+            c_buf.sync_from_device_range(y_bytes, 0);
+            std::memcpy(y_bf16_outs[i], c_buf.data(), y_bytes);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[xdna2_run_q4_1_multi_fast] exception: " << e.what() << std::endl;
         return -1;
     }
 }
