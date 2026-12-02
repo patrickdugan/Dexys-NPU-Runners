@@ -1,0 +1,119 @@
+{
+  "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
+  "gpu_vram_used_mib": 0,
+  "vanilla_prompt": "Write a short paragraph explaining how a bicycle stays upright while moving.",
+  "results": [
+    {
+      "model": "bonsai-2:2b",
+      "family": "bonsai-2",
+      "backend": "FLM fused xclbin (pure NPU+RAM)",
+      "prompt_tokens": 21,
+      "gen_tokens": 64,
+      "ttft_s": 1.33,
+      "prefill_tps": 15.8,
+      "decode_tps": 10.63,
+      "cpu_cores": 0.45,
+      "rss_gb": 1.94
+    },
+    {
+      "model": "bonsai-2:4b",
+      "family": "bonsai-2",
+      "backend": "FLM fused xclbin (pure NPU+RAM)",
+      "prompt_tokens": 21,
+      "gen_tokens": 64,
+      "ttft_s": 2.23,
+      "prefill_tps": 9.4,
+      "decode_tps": 5.81,
+      "cpu_cores": 0.40,
+      "rss_gb": 3.49
+    },
+    {
+      "model": "bonsai-2:9b",
+      "family": "bonsai-2",
+      "backend": "FLM fused xclbin (pure NPU+RAM)",
+      "prompt_tokens": 21,
+      "gen_tokens": 64,
+      "ttft_s": 3.68,
+      "prefill_tps": 5.7,
+      "decode_tps": 3.46,
+      "cpu_cores": 0.28,
+      "rss_gb": 7.57
+    },
+    {
+      "model": "nanbeige-4.2-3b (loops=1)",
+      "family": "nanbeige-4.2-3b",
+      "backend": "xdna2_deli_npu fast mode (dequant+mm, 1 passive CPU thread)",
+      "gen_tokens": 8,
+      "ttft_s": 3.79,
+      "prefill_256_tps": 28.8,
+      "decode_tps": 0.326,
+      "cpu_cores": 0.12,
+      "rss_gb": 4.92
+    },
+    {
+      "model": "nanbeige-4.2-3b (loops=2)",
+      "family": "nanbeige-4.2-3b",
+      "backend": "xdna2_deli_npu fast mode (dequant+mm, 1 passive CPU thread)",
+      "gen_tokens": 8,
+      "ttft_s": 6.88,
+      "prefill_256_tps": 15.8,
+      "decode_tps": 0.167,
+      "cpu_cores": 0.12,
+      "rss_gb": 4.96
+    },
+    {
+      "model": "dory-1.0-4b (loops=1)",
+      "family": "dory-1.0-4b",
+      "backend": "xdna2_deli_npu fast mode (dequant+mm, 1 passive CPU thread)",
+      "gen_tokens": 8,
+      "ttft_s": 5.15,
+      "prefill_256_tps": 19.8,
+      "decode_tps": 0.235,
+      "cpu_cores": 0.16,
+      "rss_gb": 4.88
+    },
+    {
+      "model": "dory-1.0-4b (loops=2)",
+      "family": "dory-1.0-4b",
+      "backend": "xdna2_deli_npu fast mode (dequant+mm, 1 passive CPU thread)",
+      "gen_tokens": 8,
+      "ttft_s": 7.73,
+      "prefill_256_tps": 10.7,
+      "decode_tps": 0.148,
+      "cpu_cores": 0.16,
+      "rss_gb": 4.88
+    },
+    {
+      "model": "inkling-2-mini (gguf-fast, passes=1)",
+      "family": "inkling-2-mini",
+      "backend": "gguf-fast (dequant+mm + LRU expert BOs, 1 passive CPU thread)",
+      "prompt_tokens": 3,
+      "ttft_s": 10.968,
+      "prefill_tps": 0.274,
+      "decode_tps": 0.032,
+      "decode_note": "Includes 122 cold expert Q4_1 packs on 1 thread during decode step",
+      "cpu_cores": 0.77,
+      "rss_gb": 8.18,
+      "npu_dispatches": 3008
+    },
+    {
+      "model": "inkling-2-mini (gguf-fast, passes=3)",
+      "family": "inkling-2-mini",
+      "backend": "gguf-fast (dequant+mm + resident LRU expert BOs, 1 passive CPU thread)",
+      "prompt_tokens": 3,
+      "ttft_s": 20.411,
+      "prefill_tps": 0.147,
+      "decode_tps": 0.051,
+      "decode_note": "Warm resident expert BOs (5,170 cache hits, 6,016 NPU dispatches across 48 MoE layers x 8 experts)",
+      "cpu_cores": 0.52,
+      "rss_gb": 10.12,
+      "npu_dispatches": 6016
+    }
+  ],
+  "skipped": [
+    {
+      "model": "bonsai-2.5:27b-mtp",
+      "reason": "17.11 GB Q4NX requires >=19 GB free RAM; only 9.94 GB physical RAM was free during run due to pre-existing background llama-server"
+    }
+  ]
+}
