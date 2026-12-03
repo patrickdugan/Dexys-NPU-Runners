@@ -214,12 +214,15 @@ class Xdna2DeliBackend:
                         self.has_rtm2 = True
                         break
 
-        # Reusable scratch BOs grown lazily to avoid per-call XRT allocation overhead
+        # Pre-size rtm2 scratch BOs up to M=512 (44 MB total) so XRT never reallocates scratch BOs mid-run
         self._scratch_w_bf16: Optional[Xdna2Bf16Buffer] = None
         self._scratch_a_bf16: Optional[Xdna2Bf16Buffer] = None
         self._scratch_c_bf16: Optional[Xdna2Bf16Buffer] = None
         self._scratch_x_vec: Optional[Xdna2Bf16Buffer] = None
         self._scratch_y_vec: Optional[Xdna2Bf16Buffer] = None
+        if self.has_rtm2:
+            self._ensure_scratch("_scratch_a_bf16", 512 * 12288)
+            self._ensure_scratch("_scratch_c_bf16", 512 * 32768)
 
     def _setup_signatures(self) -> None:
         d = self._dll
@@ -328,6 +331,57 @@ class Xdna2DeliBackend:
             ctypes.c_uint32,
         ]
         d.xdna2_convert_q4_1_reordered_to_q4k.restype = None
+
+        d.xdna2_rmsnorm_f32_to_bf16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float,
+        ]
+        d.xdna2_rmsnorm_f32_to_bf16.restype = None
+
+        d.xdna2_add_bf16_and_rmsnorm.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_float,
+        ]
+        d.xdna2_add_bf16_and_rmsnorm.restype = None
+
+        d.xdna2_l2norm_f32_to_bf16.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int,
+        ]
+        d.xdna2_l2norm_f32_to_bf16.restype = None
+
+        d.xdna2_dory_interp_l2norm.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int,
+        ]
+        d.xdna2_dory_interp_l2norm.restype = None
+
+        d.xdna2_dory_silu_l2norm.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ]
+        d.xdna2_dory_silu_l2norm.restype = None
+
+        d.xdna2_fused_gqa_decode.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        d.xdna2_fused_gqa_decode.restype = None
+
+        d.xdna2_run_q4k_rtm2_lm_head_topk.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        d.xdna2_run_q4k_rtm2_lm_head_topk.restype = ctypes.c_int
 
         d.xdna2_get_stats.argtypes = [
             ctypes.c_void_p,
@@ -497,6 +551,153 @@ class Xdna2DeliBackend:
             for dst, src in zip(outputs, ch_outs):
                 dst[s0:s1] = src
         return outputs
+
+    def lm_head_topk_rtm2(
+        self,
+        x_bf16: torch.Tensor,
+        chunks: Sequence[Tuple[int, int, int, Xdna2U8Buffer]],
+        K: int,
+        top_k: int = 1,
+        logit_scale: float = 1.0,
+        logit_scale_vec: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Streaming BF16 lm_head top-k (or argmax) directly out of NPU scratch BO (zero 170 MB FP32 alloc!)."""
+        assert self.has_rtm2, "mm_rtm2_glu.xclbin not registered"
+        assert x_bf16.ndim == 2 and x_bf16.shape[1] == K
+        M_total = x_bf16.shape[0]
+        if x_bf16.dtype == torch.bfloat16 and x_bf16.device.type == "cpu" and x_bf16.is_contiguous():
+            x_bf = x_bf16
+        else:
+            x_bf = x_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+
+        n_c = len(chunks)
+        r0_arr = (ctypes.c_uint32 * n_c)(*(c[0] for c in chunks))
+        nr_arr = (ctypes.c_uint32 * n_c)(*(c[1] for c in chunks))
+        np_arr = (ctypes.c_uint32 * n_c)(*(c[2] for c in chunks))
+        bo_arr = (ctypes.c_void_p * n_c)(*(c[3].handle for c in chunks))
+        max_np = max(c[2] for c in chunks)
+        ls_ptr = ctypes.c_void_p(logit_scale_vec.data_ptr()) if logit_scale_vec is not None else None
+
+        vals = torch.empty((M_total, top_k), dtype=torch.float32)
+        ids = torch.empty((M_total, top_k), dtype=torch.int32)
+        a_bf16 = self._ensure_scratch("_scratch_a_bf16", min(M_total, 512) * K if M_total > 512 else max(64, ((M_total + 63) // 64) * 64) * K)
+        c_bf16 = self._ensure_scratch("_scratch_c_bf16", min(M_total, 512) * max_np if M_total > 512 else max(64, ((M_total + 63) // 64) * 64) * max_np)
+
+        for s0 in range(0, M_total, 512):
+            s1 = min(s0 + 512, M_total)
+            mc = s1 - s0
+            xc = x_bf[s0:s1] if (s0 == 0 and s1 == M_total) else x_bf[s0:s1].contiguous()
+            vc = vals[s0:s1] if (s0 == 0 and s1 == M_total) else torch.empty((mc, top_k), dtype=torch.float32)
+            ic = ids[s0:s1] if (s0 == 0 and s1 == M_total) else torch.empty((mc, top_k), dtype=torch.int32)
+            rc = self._dll.xdna2_run_q4k_rtm2_lm_head_topk(
+                self._ctx, mc, K, n_c, r0_arr, nr_arr, np_arr, bo_arr,
+                ctypes.c_void_p(xc.data_ptr()), a_bf16.handle, c_bf16.handle,
+                top_k, float(logit_scale), ls_ptr, ctypes.c_void_p(vc.data_ptr()), ctypes.c_void_p(ic.data_ptr()),
+            )
+            if rc != 0:
+                raise RuntimeError(f"xdna2_run_q4k_rtm2_lm_head_topk failed with status {rc}")
+            if s0 != 0 or s1 != M_total:
+                vals[s0:s1] = vc
+                ids[s0:s1] = ic
+        return vals, ids
+
+    def rmsnorm_f32_to_bf16(self, out_bf16: torch.Tensor, x_f32: torch.Tensor, w_f32: torch.Tensor, eps: float) -> None:
+        M, H = x_f32.shape[0], x_f32.shape[-1]
+        self._dll.xdna2_rmsnorm_f32_to_bf16(
+            ctypes.c_void_p(out_bf16.data_ptr()), ctypes.c_void_p(x_f32.data_ptr()),
+            ctypes.c_void_p(w_f32.data_ptr()), M, H, float(eps),
+        )
+
+    def add_bf16_and_rmsnorm(
+        self, resid_f32: torch.Tensor, delta_bf16: torch.Tensor,
+        next_norm_w: Optional[torch.Tensor], out_bf16: Optional[torch.Tensor], eps: float,
+    ) -> None:
+        M, H = resid_f32.shape[0], resid_f32.shape[-1]
+        self._dll.xdna2_add_bf16_and_rmsnorm(
+            ctypes.c_void_p(resid_f32.data_ptr()), ctypes.c_void_p(delta_bf16.data_ptr()),
+            ctypes.c_void_p(next_norm_w.data_ptr()) if next_norm_w is not None else None,
+            ctypes.c_void_p(out_bf16.data_ptr()) if out_bf16 is not None else None,
+            M, H, float(eps),
+        )
+
+    def l2norm_f32_to_bf16(self, x_f32: torch.Tensor, out_bf16: Optional[torch.Tensor], inplace_f32: bool = True) -> None:
+        M, H = x_f32.shape[0], x_f32.shape[-1]
+        self._dll.xdna2_l2norm_f32_to_bf16(
+            ctypes.c_void_p(x_f32.data_ptr()),
+            ctypes.c_void_p(out_bf16.data_ptr()) if out_bf16 is not None else None,
+            M, H, 1 if inplace_f32 else 0,
+        )
+
+    def dory_interp_l2norm(
+        self, h_f32: torch.Tensor, delta_bf16: torch.Tensor, rate_f32: torch.Tensor,
+        out_bf16: Optional[torch.Tensor], norm_next: bool = True,
+    ) -> None:
+        M, H = h_f32.shape[0], h_f32.shape[-1]
+        self._dll.xdna2_dory_interp_l2norm(
+            ctypes.c_void_p(h_f32.data_ptr()), ctypes.c_void_p(delta_bf16.data_ptr()),
+            ctypes.c_void_p(rate_f32.data_ptr()),
+            ctypes.c_void_p(out_bf16.data_ptr()) if out_bf16 is not None else None,
+            M, H, 1 if norm_next else 0,
+        )
+
+    def dory_silu_l2norm(
+        self, out_bf16: torch.Tensor, gu_cat_bf16: torch.Tensor, up_col_offset: int,
+        suv_gate: torch.Tensor, suv_up: torch.Tensor,
+    ) -> None:
+        M = gu_cat_bf16.shape[0]
+        stride = gu_cat_bf16.shape[1]
+        I = suv_gate.numel()
+        base = gu_cat_bf16.data_ptr()
+        self._dll.xdna2_dory_silu_l2norm(
+            ctypes.c_void_p(out_bf16.data_ptr()),
+            ctypes.c_void_p(base), stride,
+            ctypes.c_void_p(base + up_col_offset * 2), stride,
+            ctypes.c_void_p(suv_gate.data_ptr()), ctypes.c_void_p(suv_up.data_ptr()),
+            M, I,
+        )
+
+    def fused_gqa_decode(
+        self,
+        qkv_cat_bf16: torch.Tensor,
+        k_col_offset: int,
+        v_col_offset: int,
+        Hq: int,
+        Hkv: int,
+        D: int,
+        cos_pos: torch.Tensor,
+        sin_pos: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        write_pos: torch.Tensor,
+        start_pos: torch.Tensor,
+        should_write: bool,
+        attn_scale: float,
+        out_bf16: torch.Tensor,
+        q_scale: Optional[torch.Tensor] = None,
+        l2_norm_qk: bool = False,
+        g_col_offset: Optional[int] = None,
+        gate_scale: Optional[torch.Tensor] = None,
+    ) -> None:
+        B = qkv_cat_bf16.shape[0]
+        stride = qkv_cat_bf16.shape[1]
+        max_len = k_cache.shape[2]
+        base = qkv_cat_bf16.data_ptr()
+        g_ptr = ctypes.c_void_p(base + g_col_offset * 2) if g_col_offset is not None else None
+        gs_ptr = ctypes.c_void_p(gate_scale.data_ptr()) if gate_scale is not None else None
+        qs_ptr = ctypes.c_void_p(q_scale.data_ptr()) if q_scale is not None else None
+        self._dll.xdna2_fused_gqa_decode(
+            B, Hq, Hkv, D, max_len,
+            ctypes.c_void_p(base), stride,
+            ctypes.c_void_p(base + k_col_offset * 2), stride,
+            ctypes.c_void_p(base + v_col_offset * 2), stride,
+            ctypes.c_void_p(cos_pos.data_ptr()), ctypes.c_void_p(sin_pos.data_ptr()),
+            qs_ptr, 1 if l2_norm_qk else 0,
+            ctypes.c_void_p(k_cache.data_ptr()), ctypes.c_void_p(v_cache.data_ptr()),
+            ctypes.c_void_p(write_pos.data_ptr()), ctypes.c_void_p(start_pos.data_ptr()),
+            1 if should_write else 0, float(attn_scale),
+            g_ptr, stride if g_ptr is not None else 0, gs_ptr,
+            ctypes.c_void_p(out_bf16.data_ptr()),
+        )
 
     def linear_multi_fast(
         self,

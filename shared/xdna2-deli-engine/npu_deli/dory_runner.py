@@ -9,6 +9,12 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from npu_deli.batched_utils import (
+    ensure_kv_capacity,
+    expand_prefix_kv_cache,
+    left_pad_prompts,
+    sample_from_topk,
+)
 from npu_deli.deli_hooks import DeliHookBus, SliceSite
 from npu_deli.weights import DeliWeightStore
 from npu_deli.xdna2_backend import Xdna2DeliBackend, configure_low_cpu_host
@@ -102,21 +108,25 @@ class DoryNPURunner:
         self.attn_scaling = self.head_dim ** -0.5
 
         sc = self.store.scalars
-        self._logit_scale_f32 = (sc["lm_head.logit_scale"].float() * self.logit_scale_factor)
+        self._logit_scale_f32 = (sc["lm_head.logit_scale"].float() * self.logit_scale_factor).contiguous()
         self._layer_consts = []
+        self._layer_q_scale_flat = []
         self._layer_qkvg_names = []
         self._layer_gu_names = []
         self._layer_o_names = []
         self._layer_down_names = []
         for i in range(self.num_layers):
             pfx = f"model.layers.{i}"
+            qs = (sc[f"{pfx}.self_attn.sqk"].float() * self.sqk_scale).square().contiguous()
+            gs = (sc[f"{pfx}.self_attn.s_gate"].float() * self.s_gate_scale).square().contiguous()
+            ar = (sc[f"{pfx}.lambda_1"].float() * self.lambda_scale).abs().contiguous()
+            sg = (sc[f"{pfx}.mlp.suv_gate"].float() * self.suv_scale).contiguous()
+            su = (sc[f"{pfx}.mlp.suv_up"].float() * self.suv_scale).contiguous()
+            mr = (sc[f"{pfx}.lambda_2"].float() * self.lambda_scale).abs().contiguous()
+            self._layer_q_scale_flat.append(qs.reshape(-1).contiguous())
             self._layer_consts.append((
-                (sc[f"{pfx}.self_attn.sqk"].float() * self.sqk_scale).square().view(1, self.num_heads, 1, self.head_dim),
-                (sc[f"{pfx}.self_attn.s_gate"].float() * self.s_gate_scale).square(),
-                (sc[f"{pfx}.lambda_1"].float() * self.lambda_scale).abs(),
-                (sc[f"{pfx}.mlp.suv_gate"].float() * self.suv_scale),
-                (sc[f"{pfx}.mlp.suv_up"].float() * self.suv_scale),
-                (sc[f"{pfx}.lambda_2"].float() * self.lambda_scale).abs(),
+                qs.view(1, self.num_heads, 1, self.head_dim),
+                gs, ar, sg, su, mr,
             ))
             qkvg = [
                 f"{pfx}.self_attn.q_proj.weight",
@@ -157,6 +167,19 @@ class DoryNPURunner:
             )
         return out
 
+    def _get_rope_positions(self, pos_ids: torch.Tensor) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
+        need = int(pos_ids.max().item()) + 1
+        idx = pos_ids.clamp_min(0)
+        out: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for lt, th in self.rope_thetas.items():
+            cos_t, sin_t = self._rope_tables[lt]
+            if need > cos_t.shape[0]:
+                new_len = max(need, cos_t.shape[0] * 2)
+                cos_t, sin_t = _build_rope(new_len, self.head_dim, th, offset=0)
+                self._rope_tables[lt] = (cos_t, sin_t)
+            out[lt] = (cos_t[idx].contiguous(), sin_t[idx].contiguous())
+        return out
+
     def _run_layer(
         self,
         h: torch.Tensor,
@@ -169,6 +192,7 @@ class DoryNPURunner:
         kv_mode: str = "per_loop",
         is_last_loop: bool = True,
         use_npu: Optional[bool] = None,
+        start_pos: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         npu = self.use_npu if use_npu is None else use_npu
         active_hooks = None if self.fast_mode else hooks
@@ -176,6 +200,56 @@ class DoryNPURunner:
         ltype = self.layer_types[layer_idx]
         cos_b, sin_b = rope_cache[ltype]
         q_scale, gate_scale, attn_rate, suv_gate, suv_up, mlp_rate = self._layer_consts[layer_idx]
+
+        # Fast zero-PyTorch C++ AVX2 decode path for S == 1 with KV cache on mm_rtm2_glu!
+        if (
+            S == 1
+            and kv_cache is not None
+            and npu
+            and self.store._use_rtm2
+            and self.store.backend is not None
+            and active_hooks is None
+            and tuple(self._layer_qkvg_names[layer_idx]) in self.store._fused_bos
+            and tuple(self._layer_gu_names[layer_idx]) in self.store._fused_bos
+        ):
+            b_eng = self.store.backend
+            h2d = (h if h.dtype == torch.float32 else h.float()).reshape(B, H).contiguous().clone()
+            h_bf = torch.empty((B, H), dtype=torch.bfloat16)
+            b_eng.l2norm_f32_to_bf16(h2d, h_bf, inplace_f32=True)
+            qkvg_cat, slices = self.store.linear_fused_raw(h_bf, self._layer_qkvg_names[layer_idx])
+            k_off = slices[0][1]
+            v_off = k_off + slices[1][1]
+            g_off = v_off + slices[2][1]
+
+            cache_loop = 0 if (stage != "recurrent" or kv_mode == "last_loop") else loop_idx
+            key_id = (layer_idx, cache_loop)
+            should_write = (kv_mode != "last_loop" or is_last_loop or stage != "recurrent")
+            prev_len = kv_cache[key_id][2] if key_id in kv_cache else 0
+            kb, vb = ensure_kv_capacity(kv_cache, key_id, B, self.num_kv_heads, self.head_dim, prev_len + 1)
+            if should_write:
+                kv_cache[key_id][2] = prev_len + 1
+
+            wpos = torch.full((B,), prev_len, dtype=torch.int32)
+            spos = start_pos.to(torch.int32).contiguous() if start_pos is not None else torch.zeros((B,), dtype=torch.int32)
+            if ltype == "sliding_attention":
+                spos = torch.maximum(spos, (wpos - self.sliding_window + 1).clamp_min(0))
+            cos2d = cos_b.expand(B, 1, 1, self.head_dim).reshape(B, self.head_dim).contiguous()
+            sin2d = sin_b.expand(B, 1, 1, self.head_dim).reshape(B, self.head_dim).contiguous()
+            attn_bf = torch.empty((B, self.num_heads * self.head_dim), dtype=torch.bfloat16)
+            b_eng.fused_gqa_decode(
+                qkvg_cat, k_off, v_off, self.num_heads, self.num_kv_heads, self.head_dim,
+                cos2d, sin2d, kb, vb, wpos, spos, should_write, self.attn_scaling, attn_bf,
+                q_scale=self._layer_q_scale_flat[layer_idx], l2_norm_qk=True,
+                g_col_offset=g_off, gate_scale=gate_scale,
+            )
+            o_bf = self.store.linear(attn_bf, self._layer_o_names[layer_idx], act_mode=0, use_npu=True)
+            b_eng.dory_interp_l2norm(h2d, o_bf, attn_rate, h_bf, norm_next=True)
+            gu_cat, gu_slices = self.store.linear_fused_raw(h_bf, self._layer_gu_names[layer_idx])
+            mlp_in_bf = torch.empty((B, self.intermediate_size), dtype=torch.bfloat16)
+            b_eng.dory_silu_l2norm(mlp_in_bf, gu_cat, gu_slices[0][1], suv_gate, suv_up)
+            mlp_bf = self.store.linear(mlp_in_bf, self._layer_down_names[layer_idx], act_mode=0, use_npu=True)
+            b_eng.dory_interp_l2norm(h2d, mlp_bf, mlp_rate, None, norm_next=False)
+            return h2d.view(B, 1, H)
 
         # Pre-attention L2Norm (keep in FP32 on host for fast CPU vector ops; NPU casts at DMA boundary)
         h_f = _l2_norm_f32(h)
@@ -256,10 +330,18 @@ class DoryNPURunner:
         if S_q > 1:
             q_pos = torch.arange(S_k - S_q, S_k).unsqueeze(1)
             k_pos = torch.arange(S_k).unsqueeze(0)
-            mask = k_pos > q_pos
+            mask = (k_pos > q_pos)
             if ltype == "sliding_attention":
                 mask = mask | ((q_pos - k_pos) >= self.sliding_window)
-            scores = scores.masked_fill(mask.view(1, 1, 1, S_q, S_k), float("-inf"))
+            mask_5d = mask.view(1, 1, 1, S_q, S_k)
+            if start_pos is not None:
+                pad_mask = (k_pos.view(1, 1, 1, 1, S_k) < start_pos.view(B, 1, 1, 1, 1))
+                diag = (k_pos == q_pos).view(1, 1, 1, S_q, S_k)
+                mask_5d = mask_5d | (pad_mask & ~diag)
+            scores = scores.masked_fill(mask_5d, float("-inf"))
+        elif start_pos is not None:
+            k_pos = torch.arange(S_k).view(1, 1, 1, 1, S_k)
+            scores = scores.masked_fill(k_pos < start_pos.view(B, 1, 1, 1, 1), float("-inf"))
         attn_w = F.softmax(scores, dim=-1)
         attn_out = torch.matmul(attn_w, v_full.unsqueeze(2)).view(B, self.num_heads, S_q, self.head_dim)
         attn_out = attn_out.transpose(1, 2).contiguous().view(B, S, self.num_heads * self.head_dim)
@@ -351,18 +433,27 @@ class DoryNPURunner:
         kv_mode: str = "per_loop",
         last_token_logits_only: bool = True,
         use_npu: Optional[bool] = None,
+        position_ids: Optional[torch.Tensor] = None,
+        start_pos: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Full Dory forward pass (prefill or decode step) with elastic loop count and deli-slice hooks."""
         B, S = input_ids.shape
         loops = self.default_loops if n_loops is None else n_loops
-        rope_cache = self._get_rope(S, pos_offset)
+        if position_ids is not None:
+            raw_r = self._get_rope_positions(position_ids)
+            rope_cache = {lt: (c.unsqueeze(1), s.unsqueeze(1)) for lt, (c, s) in raw_r.items()}
+        else:
+            rope_cache = self._get_rope(S, pos_offset)
         h = self.store.embed(input_ids).float()
 
         r_start = self.n_input
         r_end = r_start + self.n_recurrent
 
         for idx in range(r_start):
-            h = self._run_layer(h, idx, "input", -1, rope_cache, kv_cache, hooks, kv_mode=kv_mode, use_npu=use_npu)
+            h = self._run_layer(
+                h, idx, "input", -1, rope_cache, kv_cache, hooks,
+                kv_mode=kv_mode, use_npu=use_npu, start_pos=start_pos,
+            )
 
         input_hidden_states = _l2_norm_f32(h)
         for loop_idx in range(loops):
@@ -373,13 +464,16 @@ class DoryNPURunner:
             for idx in range(r_start, r_end):
                 h = self._run_layer(
                     h, idx, "recurrent", loop_idx, rope_cache, kv_cache, hooks,
-                    kv_mode=kv_mode, is_last_loop=is_last, use_npu=use_npu,
+                    kv_mode=kv_mode, is_last_loop=is_last, use_npu=use_npu, start_pos=start_pos,
                 )
             if hooks is not None:
                 h = hooks.emit(SliceSite("loop_exit", -1, loop_idx, "loop_boundary"), h.to(torch.bfloat16)).float()
 
         for idx in range(r_end, self.num_layers):
-            h = self._run_layer(h, idx, "output", -1, rope_cache, kv_cache, hooks, kv_mode=kv_mode, use_npu=use_npu)
+            h = self._run_layer(
+                h, idx, "output", -1, rope_cache, kv_cache, hooks,
+                kv_mode=kv_mode, use_npu=use_npu, start_pos=start_pos,
+            )
 
         h = _l2_norm_f32(h)
         if hooks is not None:
@@ -389,6 +483,217 @@ class DoryNPURunner:
         npu = self.use_npu if use_npu is None else use_npu
         logits = self.store.lm_head(h_for_head, use_npu=npu)
         return logits * self._logit_scale_f32
+
+    @torch.no_grad()
+    def forward_decode_step_topk(
+        self,
+        token_ids: torch.Tensor,           # [B] or [B, 1]
+        kv_cache: Dict[Tuple[int, int], list],
+        write_pos: torch.Tensor,           # [B] int32 KV write index
+        start_pos: torch.Tensor,           # [B] int32 first valid attended KV index
+        rope_pos: torch.Tensor,            # [B] long RoPE position per stream
+        n_loops: Optional[int] = None,
+        kv_mode: str = "last_loop",
+        top_k: int = 1,
+        hooks: Optional[DeliHookBus] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Ultra-fast batched C++ AVX2 + XDNA2 mm_rtm2_glu decode step for Dory -> (vals [B, top_k], ids [B, top_k])."""
+        ids_2d = token_ids.reshape(-1, 1)
+        B = ids_2d.shape[0]
+        H = self.hidden_size
+        loops = self.default_loops if n_loops is None else n_loops
+        b_eng = self.store.backend
+        assert b_eng is not None and self.store._use_rtm2, "forward_decode_step_topk requires mm_rtm2_glu backend"
+
+        rope_2d = self._get_rope_positions(rope_pos)  # {lt: (cos [B,D], sin [B,D])}
+        wpos_i32 = write_pos.to(torch.int32).contiguous()
+        spos_base = start_pos.to(torch.int32).contiguous()
+        spos_slide = torch.maximum(spos_base, (wpos_i32 - self.sliding_window + 1).clamp_min(0)).contiguous()
+        need_len = int(wpos_i32.max().item()) + 1
+
+        h_f = self.store.embed(ids_2d).float().reshape(B, H).contiguous()
+        h_bf = torch.empty((B, H), dtype=torch.bfloat16)
+        attn_bf = torch.empty((B, self.num_heads * self.head_dim), dtype=torch.bfloat16)
+        mlp_in_bf = torch.empty((B, self.intermediate_size), dtype=torch.bfloat16)
+        active_hooks = None if self.fast_mode else hooks
+
+        def _run_layer_fast(li: int, stage: str, loop_idx: int, is_last: bool) -> None:
+            nonlocal h_f
+            ltype = self.layer_types[li]
+            cos2d, sin2d = rope_2d[ltype]
+            _, gate_scale, attn_rate, suv_gate, suv_up, mlp_rate = self._layer_consts[li]
+
+            b_eng.l2norm_f32_to_bf16(h_f, h_bf, inplace_f32=True)
+            if active_hooks is not None:
+                h_f = active_hooks.emit(SliceSite(stage, li, loop_idx, "resid_pre"), h_bf.view(B, 1, H)).float().reshape(B, H).contiguous()
+                h_bf.copy_(h_f.to(torch.bfloat16))
+
+            qkvg_cat, slices = self.store.linear_fused_raw(h_bf, self._layer_qkvg_names[li])
+            k_off = slices[0][1]
+            v_off = k_off + slices[1][1]
+            g_off = v_off + slices[2][1]
+
+            cache_loop = 0 if (stage != "recurrent" or kv_mode == "last_loop") else loop_idx
+            key_id = (li, cache_loop)
+            should_write = (kv_mode != "last_loop" or is_last or stage != "recurrent")
+            kb, vb = ensure_kv_capacity(kv_cache, key_id, B, self.num_kv_heads, self.head_dim, need_len)
+            if should_write:
+                kv_cache[key_id][2] = max(kv_cache[key_id][2], need_len)
+
+            eff_spos = spos_slide if ltype == "sliding_attention" else spos_base
+            b_eng.fused_gqa_decode(
+                qkvg_cat, k_off, v_off, self.num_heads, self.num_kv_heads, self.head_dim,
+                cos2d, sin2d, kb, vb, wpos_i32, eff_spos, should_write, self.attn_scaling, attn_bf,
+                q_scale=self._layer_q_scale_flat[li], l2_norm_qk=True,
+                g_col_offset=g_off, gate_scale=gate_scale,
+            )
+            o_bf = self.store.linear(attn_bf, self._layer_o_names[li], act_mode=0, use_npu=True)
+            if active_hooks is not None:
+                o_bf = active_hooks.emit(SliceSite(stage, li, loop_idx, "attn_out"), o_bf.view(B, 1, H)).reshape(B, H).contiguous()
+            b_eng.dory_interp_l2norm(h_f, o_bf, attn_rate, h_bf, norm_next=True)
+            if active_hooks is not None:
+                h_f = active_hooks.emit(SliceSite(stage, li, loop_idx, "resid_mid"), h_bf.view(B, 1, H)).float().reshape(B, H).contiguous()
+                h_bf.copy_(h_f.to(torch.bfloat16))
+
+            gu_cat, gu_slices = self.store.linear_fused_raw(h_bf, self._layer_gu_names[li])
+            b_eng.dory_silu_l2norm(mlp_in_bf, gu_cat, gu_slices[0][1], suv_gate, suv_up)
+            mlp_bf = self.store.linear(mlp_in_bf, self._layer_down_names[li], act_mode=0, use_npu=True)
+            if active_hooks is not None:
+                mlp_bf = active_hooks.emit(SliceSite(stage, li, loop_idx, "mlp_out"), mlp_bf.view(B, 1, H)).reshape(B, H).contiguous()
+            b_eng.dory_interp_l2norm(h_f, mlp_bf, mlp_rate, None, norm_next=False)
+            if active_hooks is not None:
+                h_f = active_hooks.emit(SliceSite(stage, li, loop_idx, "resid_post"), h_f.view(B, 1, H).to(torch.bfloat16)).float().reshape(B, H).contiguous()
+
+        r_start = self.n_input
+        r_end = r_start + self.n_recurrent
+
+        for idx in range(r_start):
+            _run_layer_fast(idx, "input", -1, True)
+
+        input_hidden_states = _l2_norm_f32(h_f)
+        for loop_idx in range(loops):
+            b_eng.l2norm_f32_to_bf16(h_f, None, inplace_f32=True)
+            h_f.add_(input_hidden_states)
+            if active_hooks is not None:
+                h_f = active_hooks.emit(SliceSite("loop_entry", -1, loop_idx, "loop_boundary"), h_f.view(B, 1, H).to(torch.bfloat16)).float().reshape(B, H).contiguous()
+            is_last = loop_idx == (loops - 1)
+            for idx in range(r_start, r_end):
+                _run_layer_fast(idx, "recurrent", loop_idx, is_last)
+            if active_hooks is not None:
+                h_f = active_hooks.emit(SliceSite("loop_exit", -1, loop_idx, "loop_boundary"), h_f.view(B, 1, H).to(torch.bfloat16)).float().reshape(B, H).contiguous()
+
+        for idx in range(r_end, self.num_layers):
+            _run_layer_fast(idx, "output", -1, True)
+
+        b_eng.l2norm_f32_to_bf16(h_f, h_bf, inplace_f32=True)
+        if active_hooks is not None:
+            h_bf = active_hooks.emit(SliceSite("final_norm", -1, -1, "final_norm"), h_bf.view(B, 1, H)).reshape(B, H).contiguous()
+
+        if self._logit_scale_f32.numel() == 1:
+            return self.store.lm_head_topk(h_bf, top_k=top_k, logit_scale=float(self._logit_scale_f32.item()), use_npu=True)
+        return self.store.lm_head_topk(h_bf, top_k=top_k, logit_scale_vec=self._logit_scale_f32, use_npu=True)
+
+    @torch.no_grad()
+    def generate_batched(
+        self,
+        prompts_ids: List[List[int]],
+        max_new_tokens: int = 32,
+        n_loops: Optional[int] = None,
+        kv_mode: str = "last_loop",
+        temperature: float = 0.0,
+        top_k: int = 50,
+        top_p: float = 0.95,
+        pad_token_id: int = 0,
+        eos_token_ids: Optional[set[int]] = None,
+        hooks: Optional[DeliHookBus] = None,
+        seed: Optional[int] = None,
+        prefix_shared: bool = False,
+    ) -> Tuple[List[List[int]], Dict[str, float]]:
+        """High-throughput batched NPU generation (B=1..512) for Dory 1.0-4B (distinct prompts or prefix-shared rollouts)."""
+        import time
+
+        B = len(prompts_ids)
+        assert B > 0
+        loops = self.default_loops if n_loops is None else n_loops
+        eff_k = 1 if temperature <= 0.0 else max(1, min(int(top_k), 64))
+        gen = torch.Generator()
+        if seed is not None:
+            gen.manual_seed(seed)
+
+        t_p0 = time.perf_counter()
+        if prefix_shared:
+            p0 = prompts_ids[0]
+            S = len(p0)
+            kv1: Dict[Tuple[int, int], list] = {}
+            logits1 = self.forward(
+                torch.tensor([p0], dtype=torch.long), n_loops=loops, hooks=hooks,
+                kv_cache=kv1, pos_offset=0, kv_mode=kv_mode, last_token_logits_only=True,
+            )[:, -1, :]
+            tv = torch.topk(logits1, k=eff_k, dim=-1)
+            vals0 = tv.values.float().expand(B, eff_k).contiguous()
+            ids0 = tv.indices.to(torch.int32).expand(B, eff_k).contiguous()
+            kv = expand_prefix_kv_cache(kv1, B, max_new_tokens)
+            start_pos = torch.zeros((B,), dtype=torch.int32)
+            write_pos = torch.full((B,), S, dtype=torch.int32)
+            rope_pos = torch.full((B,), S, dtype=torch.long)
+            prompt_tokens_total = S
+        else:
+            input_ids, start_pos, seq_lens = left_pad_prompts(prompts_ids, pad_token_id=pad_token_id)
+            S = input_ids.shape[1]
+            pos_grid = (torch.arange(S).unsqueeze(0) - start_pos.to(torch.long).unsqueeze(1)).clamp_min(0)
+            kv: Dict[Tuple[int, int], list] = {}
+            logits_pf = self.forward(
+                input_ids, n_loops=loops, hooks=hooks, kv_cache=kv, kv_mode=kv_mode,
+                last_token_logits_only=True, position_ids=pos_grid, start_pos=start_pos,
+            )[:, -1, :]
+            tv = torch.topk(logits_pf, k=eff_k, dim=-1)
+            vals0, ids0 = tv.values.float(), tv.indices.to(torch.int32)
+            write_pos = torch.full((B,), S, dtype=torch.int32)
+            rope_pos = seq_lens.to(torch.long)
+            prompt_tokens_total = int(seq_lens.sum().item())
+        t_pf = time.perf_counter() - t_p0
+
+        next_tok = sample_from_topk(vals0, ids0, temperature=temperature, top_p=top_p, generator=gen)
+        out_tokens = torch.empty((B, max_new_tokens), dtype=torch.long)
+        out_tokens[:, 0] = next_tok
+        finished = torch.zeros((B,), dtype=torch.bool)
+        if eos_token_ids:
+            for e in eos_token_ids:
+                finished |= (next_tok == e)
+
+        t_d0 = time.perf_counter()
+        steps_run = 1
+        for step in range(1, max_new_tokens):
+            if eos_token_ids and bool(finished.all()):
+                break
+            vals, ids = self.forward_decode_step_topk(
+                next_tok, kv, write_pos, start_pos, rope_pos,
+                n_loops=loops, kv_mode=kv_mode, top_k=eff_k, hooks=hooks,
+            )
+            next_tok = sample_from_topk(vals, ids, temperature=temperature, top_p=top_p, generator=gen)
+            if eos_token_ids:
+                next_tok = torch.where(finished, torch.full_like(next_tok, pad_token_id), next_tok)
+                for e in eos_token_ids:
+                    finished |= (next_tok == e)
+            out_tokens[:, step] = next_tok
+            write_pos += 1
+            rope_pos += 1
+            steps_run += 1
+        t_dec = time.perf_counter() - t_d0
+
+        decoded_steps = max(steps_run - 1, 0)
+        stats = {
+            "batch_size": B,
+            "prompt_tokens_total": prompt_tokens_total,
+            "decode_tokens_total": B * decoded_steps,
+            "prefill_s": t_pf,
+            "decode_s": t_dec,
+            "prefill_tps": prompt_tokens_total / max(t_pf, 1e-6),
+            "decode_tps_aggregate": (B * decoded_steps) / max(t_dec, 1e-6) if decoded_steps > 0 else 0.0,
+            "decode_tps_per_stream": decoded_steps / max(t_dec, 1e-6) if decoded_steps > 0 else 0.0,
+            "ms_per_step": (t_dec / max(decoded_steps, 1)) * 1e3,
+        }
+        return out_tokens[:, :steps_run].tolist(), stats
 
     @torch.no_grad()
     def forward_output_block_only(

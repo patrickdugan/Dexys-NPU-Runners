@@ -31,4 +31,24 @@ All benchmarks measured live on **AMD Strix Point XDNA2 (`aie2p`, 32 cores)** fr
 
 *Note:* For maximum-speed vanilla Inkling-2-Mini chat on NPU (no custom GGUF streaming), use `models/inkling-2-mini/fast_npu.py --backend flm` (AMD-signed fused `Inkling-2-Mini-NPU2` xclbins).
 
-Raw JSON: [`results/vanilla_npu_tps.json`](results/vanilla_npu_tps.json).
+## High-Throughput Batched Parallel Rollouts (`B = 1..512`, `0 MiB` GPU VRAM)
+
+Because `mm_rtm2_glu.xclbin` executes `64..512`-row AIE2P tiles (`m=16..128`), batching parallel trajectories, BPD sweeps, or variable-length prompts fills the free AIE compute lanes. Paired with native C++ AVX2 fused `RoPE + KV-cache + GQA` (`xdna2_fused_gqa_decode`), fused RMSNorm/L2Norm/Dory nGPT ops, and zero-allocation streaming BF16 `lm_head` top-k (including per-vocab `logit_scale_vec`), both models scale cleanly past **100–300+ tok/s** on the laptop NPU alone (leaving your discrete GPU 100% free):
+
+| Model | `B=1` Solo Peak | `B=64` (`m=16`) | `B=128` (`m=32`) | `B=256` (`m=64`) | `B=512` (`m=128` zero-rearm) | Gain vs `B=1` | Gain vs Original `dequant+mm` | Variable-Length `B=4` vs `B=1` Parity |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`nanbeige-4.2-3b (loops=1)`** | `6.88` tok/s | `154.3` tok/s | `215.9` tok/s | `168.0` tok/s | **`305.9` tok/s** (`2.50`c, `10.3 GB`) | **44.5×** | **938×** | `3/4` seq (`41/48` tok) |
+| **`nanbeige-4.2-3b (loops=2)`** | `3.76` tok/s | `67.7` tok/s | `78.2` tok/s | `90.6` tok/s | **`94.8` tok/s** (`2.92`c, `15.8 GB`) | **25.2×** | **568×** | `3/4` seq (`41/48` tok) |
+| **`dory-1.0-4b (loops=1)`** | `4.93` tok/s | `107.0` tok/s | `130.7` tok/s | `141.3` tok/s | **`162.2` tok/s** (`2.86`c, `10.8 GB`) | **32.9×** | **690×** | **`4/4` seq (`48/48` tok exact)** |
+| **`dory-1.0-4b (loops=2)`** | `2.91` tok/s | `66.6` tok/s | `86.5` tok/s | `86.7` tok/s | **`116.9` tok/s** (`3.17`c, `10.4 GB`) | **40.2×** | **790×** | **`4/4` seq (`48/48` tok exact)** |
+
+*Tip:* `B=1..512` numbers above were measured even while Windows `WorkloadsSessionHost` held 2 active background NPU contexts (check with `xrt-smi examine -r aie-partitions`). Pausing Windows Studio Effects / AI background NPU workloads yields further headroom.
+
+CLI usage:
+```bash
+python shared/xdna2-deli-engine/batch_rollout_npu.py \
+  --model dory --model-dir /path/to/dory-1.0-4b-npu \
+  --prompt "Explain how a bicycle stays upright." --batch 128 --loops 2 --tokens 64
+```
+
+Raw JSONs: [`results/vanilla_npu_tps.json`](results/vanilla_npu_tps.json) · [`results/batched_npu_tps.json`](results/batched_npu_tps.json).

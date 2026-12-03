@@ -282,6 +282,37 @@ class DeliWeightStore:
             ]
         return [self.linear(x, name, act_mode=act, use_npu=False) for name, act in zip(names, acts)]
 
+    def linear_fused_raw(self, x2d_bf16: torch.Tensor, names: list[str]) -> tuple[torch.Tensor, list[tuple[int, int]]]:
+        """Execute a pre-fused Q4_K BO and return the contiguous concatenated BF16 output + (N_orig, N_pad) slices."""
+        assert self._use_rtm2 and self.backend is not None
+        fbo, total_npad, slices = self._fused_bos[tuple(names)]
+        K = x2d_bf16.shape[-1]
+        y_cat = self.backend.linear_multi_rtm2(x2d_bf16, [(fbo, total_npad, 0)], K)[0]
+        return y_cat, slices
+
+    def lm_head_topk(
+        self,
+        x: torch.Tensor,
+        top_k: int = 1,
+        logit_scale: float = 1.0,
+        logit_scale_vec: Optional[torch.Tensor] = None,
+        use_npu: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zero-allocation streaming BF16 lm_head top-k on XDNA2 NPU -> (vals_f32 [..., top_k], ids_i32 [..., top_k])."""
+        orig_shape = x.shape
+        K = orig_shape[-1]
+        x2d = x.reshape(-1, K)
+        if use_npu and self.backend is not None and self._use_rtm2:
+            lsv = logit_scale_vec.detach().to(device="cpu", dtype=torch.float32).contiguous() if logit_scale_vec is not None else None
+            vals, ids = self.backend.lm_head_topk_rtm2(
+                x2d, self._lm_head_chunks, K, top_k=top_k, logit_scale=logit_scale, logit_scale_vec=lsv,
+            )
+            return vals.reshape(*orig_shape[:-1], top_k), ids.reshape(*orig_shape[:-1], top_k)
+        logits = self.lm_head(x, use_npu=use_npu)
+        logits = logits * (logit_scale_vec if logit_scale_vec is not None else logit_scale)
+        tv = torch.topk(logits, k=top_k, dim=-1)
+        return tv.values.float(), tv.indices.to(torch.int32)
+
     def lm_head(self, x: torch.Tensor, use_npu: bool = True) -> torch.Tensor:
         """Execute chunked lm_head projection on AMD XDNA2 NPU (single input sync!) or CPU ref -> FP32 [..., vocab]."""
         orig_shape = x.shape
