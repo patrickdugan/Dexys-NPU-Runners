@@ -44,6 +44,7 @@ def bench_flm_model(
     bonsai_root: Path,
     max_tokens: int = 64,
     port: int = 52645,
+    pmode: str = "turbo",
 ) -> Dict[str, Any]:
     """Benchmark a fused FLM XDNA2 NPU model (Bonsai 2B/4B/9B) via streaming SSE for exact TTFT & decode TPS."""
     flm_exe = flm_dir / "flm.exe"
@@ -55,7 +56,7 @@ def bench_flm_model(
         env["FLM_CONFIG_PATH"] = str(ml)
     env["FLM_Q38_VISION"] = "0"
 
-    cmd = [str(flm_exe), "serve", model_tag, "--port", str(port), "--ctx-len", "2048", "--pmode", "performance"]
+    cmd = [str(flm_exe), "serve", model_tag, "--port", str(port), "--ctx-len", "2048", "--pmode", pmode]
     t_load0 = time.perf_counter()
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ps = psutil.Process(proc.pid)
@@ -158,7 +159,7 @@ def bench_flm_model(
         res = {
             "model": model_tag,
             "family": "bonsai-2",
-            "backend": "FLM fused xclbin (pure NPU+RAM)",
+            "backend": f"FLM fused xclbin (pure NPU+RAM, pmode={pmode})",
             "load_s": round(load_s, 2),
             "prompt_tokens": ptok,
             "gen_tokens": ctok,
@@ -284,7 +285,11 @@ sample = tok.decode(gen_ids, skip_special_tokens=True).strip().replace("\n", " "
 out = {
     "model": f"{model_key} (loops={loops})",
     "family": model_key,
-    "backend": "xdna2_deli_npu fast mode (dequant+mm, 1 CPU thread)",
+    "backend": (
+        "mm_rtm2_glu fused Q4_K+BFP16 + fused BOs + turbo (1 CPU thread)"
+        if b.has_rtm2
+        else "xdna2_deli_npu fast mode (dequant+mm, 1 CPU thread)"
+    ),
     "load_s": round(load_s, 2),
     "prompt_tokens": len(prompt_ids),
     "gen_tokens": len(gen_ids),
@@ -308,7 +313,9 @@ r.close(); b.close()
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
     env["OMP_WAIT_POLICY"] = "PASSIVE"
+    env["NPU_DELI_SKIP_PMODE"] = "1"
 
+    time.sleep(1.5)
     vram0 = gpu_vram_mib()
     p = subprocess.run(
         [sys.executable, "-c", code, model_key, str(model_dir), str(loops), str(gen_tokens), PROMPT],
@@ -375,7 +382,7 @@ r = Inkling2NPURunner(
     gguf_path,
     backend=b,
     use_npu=True,
-    max_cached_experts=1536,
+    max_cached_experts=2048,
     load_vocab=True,
     fast_mode=True,
 )
@@ -420,7 +427,11 @@ sample = "".join(vocab[i].replace("Ġ", " ").replace("Ċ", "\n") if i < len(voca
 out = {
     "model": f"inkling-2-mini (p={passes})",
     "family": "inkling-2-mini",
-    "backend": "gguf-fast (dequant+mm + LRU expert BOs, 1 CPU thread)",
+    "backend": (
+        "gguf-fast (mm_rtm2_glu + C++ GGML->Q4_K + fused dense/8-exp BOs + turbo)"
+        if b.has_rtm2
+        else "gguf-fast (dequant+mm + LRU expert BOs, 1 CPU thread)"
+    ),
     "load_s": round(load_s, 2),
     "cold_prefill_s": round(t_cold_pf, 2),
     "prompt_tokens": len(prompt_ids),
@@ -445,7 +456,9 @@ r.close(); b.close()
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
     env["OMP_WAIT_POLICY"] = "PASSIVE"
+    env["NPU_DELI_SKIP_PMODE"] = "1"
 
+    time.sleep(1.5)
     vram0 = gpu_vram_mib()
     p = subprocess.run(
         [sys.executable, "-c", code, str(gguf_path), str(passes), str(gen_tokens), PROMPT, llama_url],
@@ -476,6 +489,7 @@ def main() -> None:
     ap.add_argument("--bonsai-root", type=Path, required=True)
     ap.add_argument("--models-root", type=Path, required=True, help="Root containing dory-1.0-4b-npu & nanbeige-4.2-3b-npu")
     ap.add_argument("--inkling-gguf", type=Path, default=None)
+    ap.add_argument("--pmode", default="turbo", help="XDNA2 NPU power mode for FLM models (default: turbo)")
     ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "results" / "vanilla_npu_tps.json")
     args = ap.parse_args()
 
@@ -486,9 +500,16 @@ def main() -> None:
     results: List[Dict[str, Any]] = []
     skipped: List[Dict[str, str]] = []
 
-    print(f"=== Vanilla Inference Rollout NPU Benchmark ===\nPrompt: {PROMPT!r}\n", flush=True)
+    print(f"=== Vanilla Inference Rollout NPU Benchmark (pmode={args.pmode}) ===\nPrompt: {PROMPT!r}\n", flush=True)
 
-    # 1. Bonsai 2 series (fused FLM XDNA2 xclbins)
+    # 1. Configure XDNA2 NPU power mode ONCE before launching model subprocesses
+    import shutil
+    xrt_smi = shutil.which("xrt-smi") or r"C:\Windows\System32\AMD\xrt-smi.exe"
+    if args.pmode and os.path.exists(xrt_smi):
+        subprocess.run([xrt_smi, "configure", "--pmode", args.pmode], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        time.sleep(0.5)
+
+    # 2. Bonsai 2 series (fused FLM XDNA2 xclbins)
     for tag, folder in [
         ("bonsai-2:2b", "bonsai-2-2b-NPU2"),
         ("bonsai-2:4b", "bonsai-2-4b-NPU2"),
@@ -496,47 +517,78 @@ def main() -> None:
     ]:
         if (args.bonsai_root / "models" / folder / "model.q4nx").exists():
             try:
-                results.append(bench_flm_model(tag, args.flm_dir, args.bonsai_root, max_tokens=64))
+                results.append(bench_flm_model(tag, args.flm_dir, args.bonsai_root, max_tokens=64, pmode=args.pmode))
             except Exception as e:
                 print(f"[FAIL] {tag}: {e}", flush=True)
                 skipped.append({"model": tag, "reason": str(e)})
         else:
             skipped.append({"model": tag, "reason": "not converted locally"})
 
-    # Check RAM before 27B
+    # Check RAM before 27B (needs ~24 GB RSS live; try/except so transient OOM never aborts suite)
     free_gb = psutil.virtual_memory().available / (1024**3)
     if (args.bonsai_root / "models" / "bonsai-2.5-27b-mtp-NPU2" / "model.q4nx").exists():
-        if free_gb >= 19.0:
-            results.append(bench_flm_model("bonsai-2.5:27b-mtp", args.flm_dir, args.bonsai_root, max_tokens=32))
+        if free_gb >= 24.5:
+            try:
+                results.append(bench_flm_model("bonsai-2.5:27b-mtp", args.flm_dir, args.bonsai_root, max_tokens=32, pmode=args.pmode))
+            except Exception as e:
+                print(f"[FAIL] bonsai-2.5:27b-mtp: {e}", flush=True)
+                skipped.append({"model": "bonsai-2.5:27b-mtp", "reason": str(e)})
         else:
-            msg = f"Skipped live load (17.11 GB Q4NX needs >=19 GB free RAM; only {free_gb:.2f} GB free while background llama-server is active)"
+            msg = f"Skipped live load (24 GB RSS peak needs >=24.5 GB free RAM; only {free_gb:.2f} GB free)"
             print(f"[SKIP] bonsai-2.5:27b-mtp: {msg}", flush=True)
             skipped.append({"model": "bonsai-2.5:27b-mtp", "reason": msg})
 
-    # 2. Dory 1.0-4B (non-mechinterp fast mode: loops=1 & loops=2)
+    def _save() -> None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(
+            json.dumps(
+                {
+                    "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
+                    "pmode": args.pmode,
+                    "prompt": PROMPT,
+                    "results": results,
+                    "skipped": skipped,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    _save()
+
+    # 3. Dory 1.0-4B (non-mechinterp fast mode: loops=1 & loops=2, 32-token rollout)
     dory_dir = args.models_root / "dory-1.0-4b-npu"
     if dory_dir.exists():
         for lp in (1, 2):
-            results.append(bench_deli_fast_subprocess("dory", dory_dir, lp, 8, engine_dir, args.flm_dir, bridge_dll))
+            try:
+                results.append(bench_deli_fast_subprocess("dory", dory_dir, lp, 32, engine_dir, args.flm_dir, bridge_dll))
+            except Exception as e:
+                print(f"[FAIL] dory loops={lp}: {e}", flush=True)
+                skipped.append({"model": f"dory (loops={lp})", "reason": str(e)})
+            _save()
 
-    # 3. Nanbeige 4.2-3B (non-mechinterp fast mode: loops=1 & loops=2)
+    # 4. Nanbeige 4.2-3B (non-mechinterp fast mode: loops=1 & loops=2, 32-token rollout)
     nb_dir = args.models_root / "nanbeige-4.2-3b-npu"
     if nb_dir.exists():
         for lp in (1, 2):
-            results.append(bench_deli_fast_subprocess("nanbeige", nb_dir, lp, 8, engine_dir, args.flm_dir, bridge_dll))
+            try:
+                results.append(bench_deli_fast_subprocess("nanbeige", nb_dir, lp, 32, engine_dir, args.flm_dir, bridge_dll))
+            except Exception as e:
+                print(f"[FAIL] nanbeige loops={lp}: {e}", flush=True)
+                skipped.append({"model": f"nanbeige (loops={lp})", "reason": str(e)})
+            _save()
 
-    # 4. Inkling-2-Mini (gguf-fast non-mechinterp mode: passes=1)
+    # 5. Inkling-2-Mini (gguf-fast non-mechinterp mode: passes=1 & passes=3)
     if args.inkling_gguf and args.inkling_gguf.exists():
-        results.append(bench_inkling_fast_subprocess(args.inkling_gguf, 1, 4, repo_root, args.flm_dir, bridge_dll))
+        for p in (1, 3):
+            try:
+                results.append(bench_inkling_fast_subprocess(args.inkling_gguf, p, 8, repo_root, args.flm_dir, bridge_dll))
+            except Exception as e:
+                print(f"[FAIL] inkling-2-mini p={p}: {e}", flush=True)
+                skipped.append({"model": f"inkling-2-mini (p={p})", "reason": str(e)})
+            _save()
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    report = {
-        "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
-        "prompt": PROMPT,
-        "results": results,
-        "skipped": skipped,
-    }
-    args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    _save()
     print(f"\nSaved full benchmark report to {args.out}", flush=True)
 
 

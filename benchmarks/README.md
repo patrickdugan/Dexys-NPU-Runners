@@ -1,24 +1,34 @@
 # Vanilla Inference Rollout TPS Benchmarks (AMD Ryzen AI XDNA2 NPU)
 
-All benchmarks measured live on **AMD Strix Point XDNA2 (`aie2p`, 32 cores)** from system RAM with **0 MiB discrete GPU VRAM** (`pmode=performance` for FLM; `--mode fast` with 1 passive host CPU thread + C++ partial BO sync for custom architectures).
+All benchmarks measured live on **AMD Strix Point XDNA2 (`aie2p`, 32 cores)** from system RAM with **0 MiB discrete GPU VRAM** (`pmode=turbo`).
 
-## Results Summary
+## Before vs After Optimization
 
-| Model | Execution Path | Prefill tok/s | Decode tok/s | TTFT | CPU Cores | RSS RAM |
-|---|---|---:|---:|---:|---:|---:|
-| **`bonsai-2:2b`** | FLM fused `layer+attn` xclbin | `15.8` (21t) | **`10.63`** (64t) | `1.33s` | `0.45` | `1.94 GB` |
-| **`bonsai-2:4b`** | FLM fused `layer+attn` xclbin | `9.4` (21t) | **`5.81`** (64t) | `2.23s` | `0.40` | `3.49 GB` |
-| **`bonsai-2:9b`** | FLM fused `layer+attn` xclbin | `5.7` (21t) | **`3.46`** (64t) | `3.68s` | `0.28` | `7.57 GB` |
-| **`nanbeige-4.2-3b (loops=1)`** | `xdna2_deli_npu` fast (`dequant+mm`) | **`28.8`** (256t) | `0.326` (8t) | `3.79s` | **`0.12`** | `4.92 GB` |
-| **`nanbeige-4.2-3b (loops=2)`** | `xdna2_deli_npu` fast (`dequant+mm`) | `15.8` (256t) | `0.167` (8t) | `6.88s` | **`0.12`** | `4.96 GB` |
-| **`dory-1.0-4b (loops=1)`** | `xdna2_deli_npu` fast (`dequant+mm`) | **`19.8`** (256t) | `0.235` (8t) | `5.15s` | **`0.16`** | `4.88 GB` |
-| **`dory-1.0-4b (loops=2)`** | `xdna2_deli_npu` fast (`dequant+mm`) | `10.7` (256t) | `0.148` (8t) | `7.73s` | **`0.16`** | `4.88 GB` |
-| **`inkling-2-mini (gguf-fast, p=3)`** | `gguf-fast` (`dequant+mm`, 48 MoE layers × 8 exp) | `0.15` (3t warm) | `0.051` (warm) | `20.41s` | `0.52` | `10.12 GB` |
-| **`inkling-2-mini (gguf-fast, p=1)`** | `gguf-fast` (`dequant+mm`, 122 cold exp misses) | `0.27` (3t warm) | `0.032` | `10.97s` | `0.77` | `8.18 GB` |
+| Model | Before (`dequant+mm` / `performance`) | After (`mm_rtm2_glu` + fused BOs + `turbo`) | Speedup | Prefill tok/s (After) | TTFT (Before → After) | CPU Cores | RSS RAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`bonsai-2:2b`** | `10.63` tok/s | **`28.48` tok/s** (64t) | **2.68×** | `37.9` (21t) | `1.33s → 0.55s` | `0.68` | `1.94 GB` |
+| **`bonsai-2:4b`** | `5.81` tok/s | **`15.97` tok/s** (64t) | **2.75×** | `20.8` (21t) | `2.23s → 1.01s` | `0.59` | `3.49 GB` |
+| **`bonsai-2:9b`** | `3.46` tok/s | **`9.49` tok/s** (64t) | **2.74×** | `14.0` (21t) | `3.68s → 1.50s` | `0.48` | `7.57 GB` |
+| **`bonsai-2.5:27b-mtp`** | *(skipped — RAM)* | **`2.11` tok/s** (32t) | — | `6.9` (25t) | `3.62s` | `12.23` | `24.06 GB` |
+| **`nanbeige-4.2-3b (loops=1)`** | `0.326` tok/s | **`6.881` tok/s** (32t) | **21.1×** | **`182.5`** (256t) | `3.79s → 0.24s` | **`0.36`** | `4.86 GB` |
+| **`nanbeige-4.2-3b (loops=2)`** | `0.167` tok/s | **`3.757` tok/s** (32t) | **22.5×** | **`94.6`** (256t) | `6.88s → 0.47s` | **`0.37`** | `4.96 GB` |
+| **`dory-1.0-4b (loops=1)`** | `0.235` tok/s | **`4.929` tok/s** (32t) | **21.0×** | **`113.1`** (256t) | `5.15s → 0.39s` | `0.55` | `4.82 GB` |
+| **`dory-1.0-4b (loops=2)`** | `0.148` tok/s | **`2.911` tok/s** (32t) | **19.7×** | **`74.4`** (256t) | `7.73s → 0.85s` | `0.52` | `4.86 GB` |
+| **`inkling-2-mini (gguf-fast, p=1)`** | `0.032` tok/s | **`0.257` tok/s** (8t) | **8.0×** | `1.06` (warm) | `10.97s → 4.70s` | `1.46` | `10.41 GB` |
+| **`inkling-2-mini (gguf-fast, p=3)`** | `0.051` tok/s | **`0.174` tok/s** (8t) | **3.4×** | `0.57` (warm) | `20.41s → 8.78s` | `1.48` | `13.34 GB` |
 
-*Notes:*
-- `bonsai-2.5:27b-mtp` (`17.11 GB` Q4NX) was skipped during this run because only `9.94 GB` physical RAM was free alongside a pre-existing background `llama-server`.
-- **Why fused FLM decode (`3.5–10.6 tok/s`) is ~20–30× faster than generic `dequant+mm` decode (`0.15–0.33 tok/s`):** FLM's model-specific `layer.xclbin` / `decode.xclbin` kernels implement native `M=1` Q4_1 GEMV, whereas shape-agnostic `mm.xclbin` hard-requires `M_pad=256` (wasting 255/256ths of compute on `M=1` decode while achieving `15–29 tok/s` when saturated on 256-token prefill/eval batches).
-- For fast vanilla Inkling-2-Mini chat on NPU, use `models/inkling-2-mini/fast_npu.py --backend flm` (uses AMD-signed fused `Inkling-2-Mini-NPU2/{decode.xclbin, mm_rtm2_glu.xclbin, prefill_attn.xclbin}`).
+## What Drove the 2.7×–22.5× Speedup
+
+1. **Fused On-Chip Q4_K Dequant + BFP16 8×-MAC + Runtime-`M` (`mm_rtm2_glu.xclbin`):** Replaces the legacy 2-stage `dequant.xclbin + mm.xclbin` pipeline (which round-tripped 50 MB of BF16 weights through DDR and hard-padded `M=1` decode to `M_pad=256`). Uses 8×-MAC native BFP16 compute with runtime `m=16` (`64`-row dispatch instead of `256`) at **`cos = 0.9993–0.9999`** parity vs CPU reference.
+2. **XDNA2 Turbo Clock Mode (`--pmode turbo` / `xrt-smi configure --pmode turbo`):** Lifts the Strix Point XDNA2 NPU out of `Default`/`Performance` clocks to `Turbo`, giving **~2.7×** across Bonsai 2B/4B/9B and stacking directly onto `mm_rtm2_glu`.
+3. **Fused-N Weight BO Concatenation & Native On-NPU SwiGLU (`act_mode=3`):**
+   - Concatenates sibling Q4_K BOs along `N` (exact `512`-row granularity, zero extra RAM in `fast_mode`): `q+k+v+g` (`4→1` XRT launch on Dory), `q+k+v` (`3→1` on Nanbeige), `gate+up` (`2→1` on Dory), `5`-way dense attention + `8`-expert decode concat on Inkling, and `32768`-row `lm_head` chunks (`16–21 → 4–6` launches).
+   - Interleaves `[up_32, gate_32]` Q4_K tiles for Nanbeige to run **fused on-NPU SwiGLU** (`silu(gate) * up` inside AIE cores, `cos = 0.999999`, half output DMA sync).
+4. **Zero-Copy Host Glue & Multi-Threaded Native C++ Packers:**
+   - Precomputed per-layer FP32 scales & RoPE tables, pre-allocated chunked FP32 KV caches, and zero-copy GQA reshape cut Dory/Nanbeige host overhead from `~200 ms/tok` to `<40 ms/tok`.
+   - Multi-threaded C++ `xdna2_convert_q4_1_reordered_to_q4k` cuts Dory/Nanbeige startup from `~26s` to **`2.7–4.1s`**.
+   - Direct multi-threaded C++ `xdna2_pack_ggml_to_q4k` (NVFP4/Q8_0/Q5_K/Q4_K → FLM Q4_K with zero 21 MB FP32 intermediates) + plain-RAM LRU / reusable XRT scratch BO pool cuts Inkling cold expert packing from `119 ms → 6–11 ms` and cold 5-token prefill from `>900s → 21s`.
+
+*Note:* For maximum-speed vanilla Inkling-2-Mini chat on NPU (no custom GGUF streaming), use `models/inkling-2-mini/fast_npu.py --backend flm` (AMD-signed fused `Inkling-2-Mini-NPU2` xclbins).
 
 Raw JSON: [`results/vanilla_npu_tps.json`](results/vanilla_npu_tps.json).

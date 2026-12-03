@@ -323,6 +323,33 @@ class InklingGGUF:
     def has_tensor(self, name: str) -> bool:
         return name in self.tensors
 
+    def read_tensor_raw(self, name: str) -> Tuple[np.ndarray, int, int, int]:
+        """Zero-copy raw GGML bytes for a 2D tensor [N, K] -> (raw_u8, ggml_type, N, K)."""
+        meta = self.tensors[name]
+        assert len(meta.dims_gguf) == 2
+        K, N = meta.dims_gguf
+        start = self.data_offset + meta.offset
+        raw = np.frombuffer(self._mm, dtype=np.uint8, count=meta.nbytes, offset=start)
+        return raw, meta.ggml_type, N, K
+
+    def read_expert_raw(self, name: str, expert_idx: int) -> Tuple[np.ndarray, int, int, int, float]:
+        """Zero-copy raw GGML bytes + companion scale for a single MoE expert slice [N, K]."""
+        meta = self.tensors[name]
+        assert len(meta.dims_gguf) == 3, f"Expected 3D MoE tensor, got {meta.dims_gguf}"
+        K, N, n_exp = meta.dims_gguf
+        assert 0 <= expert_idx < n_exp
+        qk, bs = GGML_BLOCK_INFO[meta.ggml_type]
+        exp_bytes = ((K * N) // qk) * bs
+        start = self.data_offset + meta.offset + expert_idx * exp_bytes
+        raw = np.frombuffer(self._mm, dtype=np.uint8, count=exp_bytes, offset=start)
+        s_val = 1.0
+        scale_name = name[:-7] + ".scale" if name.endswith(".weight") else name + ".scale"
+        if scale_name in self.tensors:
+            s_meta = self.tensors[scale_name]
+            s_off = self.data_offset + s_meta.offset + expert_idx * 4
+            s_val = struct.unpack("<f", self._mm[s_off : s_off + 4])[0]
+        return raw, meta.ggml_type, N, K, s_val
+
     def read_tensor_fp32(self, name: str) -> torch.Tensor:
         """Read and dequantize a full tensor into FP32 torch.Tensor (PyTorch row-major shape)."""
         meta = self.tensors[name]
@@ -383,10 +410,21 @@ class InklingGGUF:
 
     def close(self) -> None:
         if getattr(self, "_mm", None) is not None:
-            self._mm.close()
+            try:
+                self._mm.close()
+            except BufferError:
+                import gc
+                gc.collect()
+                try:
+                    self._mm.close()
+                except BufferError:
+                    pass
             self._mm = None
         if getattr(self, "_file", None) is not None:
-            self._file.close()
+            try:
+                self._file.close()
+            except Exception:
+                pass
             self._file = None
 
     def __del__(self) -> None:

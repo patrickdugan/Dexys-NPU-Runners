@@ -131,6 +131,18 @@ def main() -> None:
         or "generate_dequant_q80_packed_in_q4nx_seq@Impl@Dequant@@" in s,
     )
 
+    # d3_npu.dll: npu_sequence::rtp_write + create_run(bf16, bf16, u8) for mm_rtm2_glu.xclbin
+    build_import_lib(
+        flm_dir / "d3_npu.dll",
+        out_dir,
+        lambda s: "rtp_write@npu_sequence@@" in s
+        or (
+            "create_run@" in s
+            and "npu_app@@" in s
+            and "AEAV?$buffer@Vbfloat16_t@biovault@@@@AEAV1@AEAV?$buffer@E@@@npu_app@@" in s
+        ),
+    )
+
 
 if __name__ == "__main__":
     main()

@@ -4,6 +4,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -67,8 +70,10 @@ enum dma_direction : int {
     MM2S = 1
 };
 
-enum cache_flag_t : int {
-    normal_cache = 0
+enum cache_flag_t : uint32_t {
+    no_cache = 0x00,
+    normal_cache = 0x02,
+    aggressive_cache = 0x0e
 };
 
 namespace biovault {
@@ -147,6 +152,7 @@ public:
     __declspec(dllimport) void cmds2seq();
     __declspec(dllimport) void npu_preemption(uint32_t preemption_level);
     __declspec(dllimport) void npu_dma_wait(npu_tiles tile, dma_direction dir, npu_it_channel channel);
+    __declspec(dllimport) void rtp_write(npu_tiles tile, uint32_t addr, uint32_t val);
     __declspec(dllimport) void npu_dma_memcpy_nd(
         int elem_size,
         int arg_idx,
@@ -161,9 +167,9 @@ public:
         int packet_type = 0,
         bool issue_token = false,
         cache_flag_t cache_flag = normal_cache,
-        int repeat_cnt = 0,
-        bool enable_compression = false,
-        int lock_id = -1
+        int shm_control_packet_id = 15,
+        bool submit_to_queue = true,
+        int out_of_order_id = 0
     );
 };
 
@@ -283,6 +289,8 @@ struct DeliNpuContext {
     npu_app_manager* dequant_mgr = nullptr;
     npu_app_manager* mm_mgr = nullptr;
     npu_app_manager* lm_head_mgr = nullptr;
+    npu_app_manager* rtm2_mgr = nullptr;
+    std::map<uint32_t, npu_app_manager*> gemv_q80_mgrs; // keyed by D (1024, 2048, 2560, 4096, 5120)
 
     std::unique_ptr<npu_app> alloc_app; // used purely for create_bo_buffer
     LM_Config dummy_cfg{};
@@ -293,6 +301,8 @@ struct DeliNpuContext {
     std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<npu_app>> dequant_apps;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, int>, std::unique_ptr<npu_app>> mm_apps;
     std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<npu_app>> gemv_apps;
+    std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<npu_app>> gemv_q80_apps;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, int>, std::unique_ptr<npu_app>> rtm2_apps;
 
     uint64_t dequant_calls = 0;
     uint64_t mm_calls = 0;
@@ -403,6 +413,268 @@ static npu_app* get_or_build_gemv_app(DeliNpuContext* ctx, uint32_t K, uint32_t 
     return ptr;
 }
 
+static npu_app* get_or_build_gemv_q80_app(DeliNpuContext* ctx, uint32_t D, uint32_t N) {
+    // High-bandwidth dual-channel Q8_0 M=1 GEMV (Qwen3.5 / Qwen3.8 / Hy-Memory 216KB lm_head.xclbin)
+    // Requires N % 1024 == 0 and D matching the registered xclbin's compiled hidden dim (1024/2048/2560/4096/5120).
+    auto key = std::make_pair(D, N);
+    auto it = ctx->gemv_q80_apps.find(key);
+    if (it != ctx->gemv_q80_apps.end()) {
+        return it->second.get();
+    }
+    auto mit = ctx->gemv_q80_mgrs.find(D);
+    if (mit == ctx->gemv_q80_mgrs.end() || !mit->second) {
+        return nullptr;
+    }
+
+    static constexpr npu_tiles ITs[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    static constexpr uint32_t COLS = 8;
+    static constexpr uint32_t M_PER_COL = 32 * 4;        // 128 rows per column (4 cores x 32)
+    static constexpr uint32_t M_PER_ROUND = M_PER_COL * COLS; // 1024 rows per round
+    static constexpr int X_PKT_ID = 0;
+    static constexpr int W_PKT_ID = 1;
+    static constexpr int NO_PKT = -1;
+
+    const uint32_t rounds = N / M_PER_ROUND;
+    const uint32_t lookahead = (rounds < 3u) ? rounds : 3u;
+    // Q8_0: 8704 bytes per (32 x 256) block = 8.5 bits/weight -> (M_PER_COL * D * 17 / 16) bytes -> / 2 bf16 elems
+    const size_t W_PER_COL = (static_cast<size_t>(M_PER_COL) * static_cast<size_t>(D) * 17 / 16) / sizeof(bf16);
+    const size_t W_PER_ROUND = W_PER_COL * COLS;
+    const size_t W_PER_STREAM = W_PER_COL / 2;
+
+    auto app = std::make_unique<npu_app>();
+    *app = mit->second->create_app();
+    npu_sequence& seq = *app->seq();
+    seq.clear_cmds();
+
+    // x | rms_gamma (arg 2): 2 * D bf16 elements on IT0 channel 0 (packet id 0)
+    seq.npu_dma_memcpy_nd(
+        sizeof(bf16), 2, MM2S, ITs[0], bd_0, it_channel_0,
+        {0, 0, 0, 0}, {1, 1, 1, D * 2}, {0, 0, 0, 1},
+        X_PKT_ID, 0, false, aggressive_cache
+    );
+
+    for (uint32_t r = 0; r < rounds; ++r) {
+        const uint32_t bd_offset = (r % (lookahead + 1)) * 3;
+        const auto bd_y = static_cast<npu_bd_id>(bd_1 + bd_offset);
+        const auto bd_wa = static_cast<npu_bd_id>(bd_2 + bd_offset);
+        const auto bd_wb = static_cast<npu_bd_id>(bd_3 + bd_offset);
+        for (uint32_t col = 0; col < COLS; ++col) {
+            const size_t w_col_offset = static_cast<size_t>(r) * W_PER_ROUND + static_cast<size_t>(col) * W_PER_COL;
+            const uint32_t y_offset = r * M_PER_ROUND + col * M_PER_COL;
+            seq.npu_dma_memcpy_nd(
+                sizeof(bf16), 0, S2MM, ITs[col], bd_y, it_channel_0,
+                {0, 0, 0, y_offset}, {1, 1, 1, M_PER_COL}, {0, 0, 0, 1},
+                NO_PKT, 0, true, aggressive_cache
+            );
+            // Group a: cores 0 and 1 on channel 1
+            seq.npu_dma_memcpy_nd(
+                sizeof(bf16), 1, MM2S, ITs[col], bd_wa, it_channel_1,
+                {0, 0, 0, static_cast<uint32_t>(w_col_offset)}, {1, 1, 1, static_cast<uint32_t>(W_PER_STREAM)},
+                {0, 0, 0, 1}, NO_PKT, 0, false, aggressive_cache
+            );
+            // Group b: cores 2 and 3 on channel 0 (packet-switched on col 0 alongside x)
+            seq.npu_dma_memcpy_nd(
+                sizeof(bf16), 1, MM2S, ITs[col], bd_wb, it_channel_0,
+                {0, 0, 0, static_cast<uint32_t>(w_col_offset + W_PER_STREAM)},
+                {1, 1, 1, static_cast<uint32_t>(W_PER_STREAM)}, {0, 0, 0, 1},
+                (col == 0) ? W_PKT_ID : NO_PKT, 0, false, aggressive_cache
+            );
+            if (r >= lookahead) {
+                seq.npu_dma_wait(ITs[col], S2MM, it_channel_0);
+            }
+        }
+    }
+    for (uint32_t col = 0; col < COLS; ++col) {
+        for (uint32_t i = 0; i < lookahead; ++i) {
+            seq.npu_dma_wait(ITs[col], S2MM, it_channel_0);
+        }
+    }
+    seq.cmds2seq();
+    app->update_ctrl_seq();
+
+    auto* ptr = app.get();
+    ctx->gemv_q80_apps.emplace(key, std::move(app));
+    return ptr;
+}
+
+// ---------------------------------------------------------------------------
+// Fused Q4_K Dequant + BFP16 8x-MAC + Runtime-M (m=16..128) + GLU (mm_rtm2_glu.xclbin)
+// ---------------------------------------------------------------------------
+static inline npu_tiles rtm2_get_tile(uint32_t row, uint32_t col) {
+    return static_cast<npu_tiles>((row << 4) | col);
+}
+
+static inline size_t q4k_bytes(size_t n_elems) {
+    // 4736 bytes per 32x256=8192 elements (4.625 bits/weight)
+    return (n_elems / 8192) * 4736;
+}
+
+struct Rtm2Geom { uint32_t blocks; uint32_t m; uint32_t covered; };
+
+static inline Rtm2Geom rtm2_pick_geom(uint32_t rows) {
+    Rtm2Geom g;
+    g.blocks = (rows + 511) / 512;
+    g.m = 16 * ((rows + g.blocks * 64 - 1) / (g.blocks * 64));
+    g.covered = g.blocks * 4 * g.m;
+    if (g.blocks * 512 - g.covered < 128) { g.m = 128; g.covered = g.blocks * 512; }
+    return g;
+}
+
+static void rtm2_rearm(npu_sequence* seq, uint32_t m, uint32_t ymode) {
+    static constexpr uint32_t MT_BD_BASE = 0xA0000, MT_BD_STRIDE = 0x20, MT_LOCK_BASE = 0xC0000, MT_LOCK_STRIDE = 0x10;
+    struct Ch { uint32_t ctrl; uint32_t start_bd; };
+    static constexpr Ch MT_X_CH[] = {{0xA0600, 0}, {0xA0630, 2}};
+    static constexpr Ch MT_Y_CH[] = {{0xA0608, 24}, {0xA0610, 6}, {0xA0618, 26}, {0xA0620, 8}, {0xA0638, 28}};
+    static constexpr uint32_t MT_X_S2MM[] = {0, 1};
+    static constexpr uint32_t MT_X_MM2S[] = {2, 3, 4, 5};
+    static constexpr uint32_t MT_Y_S2MM[] = {6, 7, 8, 9, 24, 25, 26, 27};
+    static constexpr uint32_t MT_Y_MM2S[] = {28, 29};
+    static constexpr uint32_t MT_X_LOCKS[] = {0, 1, 2, 3, 4};
+    static constexpr uint32_t MT_Y_LOCKS[] = {5, 6, 7, 8};
+    static constexpr uint32_t MT_LOCK_INIT[] = {2, 0, 0, 0, 0};
+    static constexpr uint32_t MT_Y_LOCK_INIT[] = {4, 4, 0, 0};
+    static constexpr uint32_t MT_Y_S2MM_D2_PLAIN = (8u << 17) | 3u, MT_Y_S2MM_D2_GLU = (4u << 17) | 3u;
+    static constexpr uint32_t MT_Y_MM2S_D0_PLAIN = 32u << 17, MT_Y_MM2S_D0_GLU = 16u << 17;
+    auto bd_word = [](uint32_t bd, uint32_t word) { return MT_BD_BASE + MT_BD_STRIDE * bd + 4 * word; };
+    const bool glu = (ymode == 1);
+    for (uint32_t col = 0; col < 8; ++col) {
+        npu_tiles mt = rtm2_get_tile(1, col);
+        const bool has_x = (col % 2) == 0;
+        if (has_x) for (auto& c : MT_X_CH) seq->rtp_write(mt, c.ctrl, 2);
+        for (auto& c : MT_Y_CH) seq->rtp_write(mt, c.ctrl, 2);
+        if (has_x) for (uint32_t i = 0; i < 5; ++i) {
+            seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_X_LOCKS[i], 63);
+            seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_X_LOCKS[i], MT_LOCK_INIT[i]);
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], 63);
+            seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], MT_Y_LOCK_INIT[i]);
+        }
+        if (has_x) {
+            for (uint32_t bd : MT_X_S2MM) seq->rtp_write(mt, bd_word(bd, 0), m * 256);
+            for (uint32_t bd : MT_X_MM2S) seq->rtp_write(mt, bd_word(bd, 0), m * 128);
+        }
+        for (uint32_t bd : MT_Y_S2MM) {
+            seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 16 : m * 32);
+            if (ymode != 0) seq->rtp_write(mt, bd_word(bd, 4), glu ? MT_Y_S2MM_D2_GLU : MT_Y_S2MM_D2_PLAIN);
+        }
+        for (uint32_t bd : MT_Y_MM2S) {
+            seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 64 : m * 128);
+            if (ymode != 0) seq->rtp_write(mt, bd_word(bd, 2), glu ? MT_Y_MM2S_D0_GLU : MT_Y_MM2S_D0_PLAIN);
+            seq->rtp_write(mt, bd_word(bd, 4), (m << 17) | 0x1F);
+        }
+        if (has_x) for (auto& c : MT_X_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
+        for (auto& c : MT_Y_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
+    }
+}
+
+static void rtm2_set_core_rows(npu_sequence* seq, uint32_t m) {
+    static constexpr uint32_t CT_EVEN = 54784, CT_ODD = 61696;
+    for (uint32_t row = 2; row < 6; ++row) {
+        const uint32_t ctp = (row % 2 == 0) ? CT_EVEN : CT_ODD;
+        for (uint32_t col = 0; col < 8; ++col) seq->rtp_write(rtm2_get_tile(row, col), ctp + 4, m / 16);
+    }
+}
+
+static npu_app* get_or_build_rtm2_app(DeliNpuContext* ctx, uint32_t covered_rows, uint32_t Din, uint32_t Dout, int rtp_act) {
+    auto key = std::make_tuple(covered_rows, Din, Dout, rtp_act);
+    auto it = ctx->rtm2_apps.find(key);
+    if (it != ctx->rtm2_apps.end()) return it->second.get();
+    if (!ctx->rtm2_mgr) return nullptr;
+
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    static constexpr uint32_t CT_EVEN = 54784, ACT_EVEN = 54848, CT_ODD = 61696, ACT_ODD = 61760;
+    static constexpr uint32_t desired_k = 512, desired_n = 64, columns = 8;
+
+    const Rtm2Geom g = rtm2_pick_geom(covered_rows);
+    const uint32_t m = g.m;
+    const uint32_t M_div_m = g.blocks;
+    const uint32_t K_div_k = Din / desired_k;
+    const uint32_t N_div_n = Dout / (desired_n * columns);
+    const bool glu = (rtp_act == 3);
+    const uint32_t Dy = glu ? (Dout / 2) : Dout;
+    const uint32_t pass_cols = glu ? (desired_n * columns / 2) : (desired_n * columns);
+    const uint32_t half_cols = pass_cols / 2;
+
+    auto app = std::make_unique<npu_app>();
+    *app = ctx->rtm2_mgr->create_app();
+    npu_sequence* seq = app->seq();
+    seq->clear_cmds();
+
+    for (uint32_t row = 2; row < 6; ++row) {
+        const bool even = (row % 2) == 0;
+        const uint32_t ctp = even ? CT_EVEN : CT_ODD;
+        const uint32_t atp = even ? ACT_EVEN : ACT_ODD;
+        for (uint32_t col = 0; col < columns; ++col) {
+            npu_tiles tile = rtm2_get_tile(row, col);
+            seq->rtp_write(tile, ctp, K_div_k);
+            seq->rtp_write(tile, atp, static_cast<uint32_t>(rtp_act));
+        }
+    }
+    rtm2_set_core_rows(seq, m);
+    if (glu) rtm2_rearm(seq, m, 1);
+    else if (m != 128) rtm2_rearm(seq, m, 0);
+
+    for (uint32_t i = 0; i < M_div_m; ++i) {
+        for (uint32_t j = 0; j < N_div_n; ++j) {
+            const uint32_t round = i * N_div_n + j;
+            const uint32_t bd_offset = (round % 2) * 8;
+            const uint32_t y_offset = (i * m * 4) * Dy + j * pass_cols;
+            const uint32_t x_offset = (i * m * 4) * Din;
+            const size_t w_offset = q4k_bytes(static_cast<size_t>(j) * desired_n * Din * columns);
+            const size_t w_col_bytes = q4k_bytes(static_cast<size_t>(desired_n) * Din);
+
+            auto y_bd_0 = static_cast<npu_bd_id>(0 + bd_offset);
+            auto y_bd_1 = static_cast<npu_bd_id>(3 + bd_offset);
+            auto x_bd   = static_cast<npu_bd_id>(1 + bd_offset);
+            auto w_bd_0 = static_cast<npu_bd_id>(2 + bd_offset);
+            auto w_bd_1 = static_cast<npu_bd_id>(4 + bd_offset);
+            for (uint32_t col = 0; col < 4; ++col) {
+                seq->npu_dma_memcpy_nd(
+                    1, 2, MM2S, IT[col], w_bd_0, it_channel_1,
+                    {0, 0, 0, static_cast<uint32_t>(w_offset + col * w_col_bytes)},
+                    {1, 1, 1, static_cast<uint32_t>(w_col_bytes)},
+                    {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
+                seq->npu_dma_memcpy_nd(
+                    1, 2, MM2S, IT[col + 4], w_bd_1, it_channel_1,
+                    {0, 0, 0, static_cast<uint32_t>(w_offset + (col + 4) * w_col_bytes)},
+                    {1, 1, 1, static_cast<uint32_t>(w_col_bytes)},
+                    {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
+                seq->npu_dma_memcpy_nd(
+                    2, 0, S2MM, IT[col], y_bd_0, it_channel_0,
+                    {0, 0, 0, y_offset + col * m * Dy},
+                    {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
+                seq->npu_dma_memcpy_nd(
+                    2, 0, S2MM, IT[col + 4], y_bd_1, it_channel_0,
+                    {0, 0, 0, y_offset + col * m * Dy + half_cols},
+                    {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
+                seq->npu_dma_memcpy_nd(
+                    2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
+                    {0, 0, 0, x_offset + col * m * Din},
+                    {1, K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
+            }
+            if (round > 0) {
+                for (int r = 0; r < 4; ++r) {
+                    seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
+                    seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
+        seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
+    }
+    if (glu) { rtm2_rearm(seq, 128, 2); rtm2_set_core_rows(seq, 128); }
+    else if (m != 128) { rtm2_rearm(seq, 128, 0); rtm2_set_core_rows(seq, 128); }
+    seq->cmds2seq();
+    app->update_ctrl_seq();
+
+    auto* ptr = app.get();
+    ctx->rtm2_apps.emplace(key, std::move(app));
+    return ptr;
+}
+
 extern "C" {
 
 __declspec(dllexport) void* xdna2_open(
@@ -449,6 +721,10 @@ __declspec(dllexport) void xdna2_close(void* handle) {
     ctx->dequant_apps.clear();
     ctx->mm_apps.clear();
     ctx->gemv_apps.clear();
+    ctx->gemv_q80_apps.clear();
+    ctx->gemv_q80_mgrs.clear();
+    ctx->rtm2_apps.clear();
+    ctx->rtm2_mgr = nullptr;
     ctx->alloc_app.reset();
     ctx->mgr.reset();
     ctx->device.reset();
@@ -473,6 +749,10 @@ __declspec(dllexport) void xdna2_free_u8(void* buf_handle) {
 
 __declspec(dllexport) void xdna2_sync_u8_to_device(void* buf_handle) {
     static_cast<buffer<uint8_t>*>(buf_handle)->sync_to_device();
+}
+
+__declspec(dllexport) void xdna2_sync_u8_to_device_range(void* buf_handle, size_t nbytes, size_t offset) {
+    static_cast<buffer<uint8_t>*>(buf_handle)->sync_to_device_range(nbytes, offset);
 }
 
 __declspec(dllexport) void* xdna2_alloc_bf16(void* handle, size_t n_elems, void** out_ptr) {
@@ -617,6 +897,539 @@ __declspec(dllexport) int xdna2_run_q4_1_multi_fast(
         std::cerr << "[xdna2_run_q4_1_multi_fast] exception: " << e.what() << std::endl;
         return -1;
     }
+}
+
+__declspec(dllexport) int xdna2_register_gemv_q80(
+    void* handle, uint32_t D, const char* xclbin_path
+) {
+    try {
+        auto* ctx = static_cast<DeliNpuContext*>(handle);
+        if (!xclbin_path || !xclbin_path[0]) return -1;
+        npu_app_manager* mgr = ctx->mgr->register_xclbin(std::string(xclbin_path));
+        if (!mgr) return -2;
+        ctx->gemv_q80_mgrs[D] = mgr;
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[xdna2_register_gemv_q80] exception: " << e.what() << std::endl;
+        return -1;
+    }
+}
+
+__declspec(dllexport) int xdna2_run_gemv_q80_multi(
+    void* handle,
+    uint32_t D,
+    uint32_t n_proj,
+    const uint32_t* N_arr,
+    const uint16_t* x_2D_bf16_in,
+    uint16_t* const* y_bf16_outs,
+    void* const* qw_in_bos,
+    void* x_scratch_bf16,
+    void* y_scratch_bf16
+) {
+    try {
+        auto* ctx = static_cast<DeliNpuContext*>(handle);
+        auto& x_buf = *static_cast<buffer<bf16>*>(x_scratch_bf16);
+        auto& y_buf = *static_cast<buffer<bf16>*>(y_scratch_bf16);
+
+        const size_t x_bytes = static_cast<size_t>(D) * 2 * sizeof(uint16_t);
+        std::memcpy(x_buf.data(), x_2D_bf16_in, x_bytes);
+        x_buf.sync_to_device_range(x_bytes, 0);
+
+        for (uint32_t i = 0; i < n_proj; ++i) {
+            const uint32_t N = N_arr[i];
+            auto* app = get_or_build_gemv_q80_app(ctx, D, N);
+            if (!app) return -3;
+            auto& w_buf = *static_cast<buffer<uint8_t>*>(qw_in_bos[i]);
+            xrt::run r = app->create_run(y_buf, w_buf, x_buf);
+            r.start();
+            ert_cmd_state st = r.wait(std::chrono::milliseconds(15000));
+            ctx->gemv_calls++;
+            if (st != ERT_CMD_STATE_COMPLETED) return static_cast<int>(st);
+            const size_t y_bytes = static_cast<size_t>(N) * sizeof(uint16_t);
+            y_buf.sync_from_device_range(y_bytes, 0);
+            std::memcpy(y_bf16_outs[i], y_buf.data(), y_bytes);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[xdna2_run_gemv_q80_multi] exception: " << e.what() << std::endl;
+        return -1;
+    }
+}
+
+__declspec(dllexport) int xdna2_register_rtm2(
+    void* handle, const char* xclbin_path
+) {
+    try {
+        auto* ctx = static_cast<DeliNpuContext*>(handle);
+        if (!xclbin_path || !xclbin_path[0]) return -1;
+        npu_app_manager* mgr = ctx->mgr->register_xclbin(std::string(xclbin_path));
+        if (!mgr) return -2;
+        ctx->rtm2_mgr = mgr;
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[xdna2_register_rtm2] exception: " << e.what() << std::endl;
+        return -1;
+    }
+}
+
+__declspec(dllexport) int xdna2_run_q4k_rtm2_multi(
+    void* handle,
+    uint32_t M,
+    uint32_t K,
+    uint32_t n_proj,
+    const uint32_t* N_arr,
+    const int* act_modes,
+    const uint16_t* x_bf16_in,
+    uint16_t* const* y_bf16_outs,
+    void* const* qw_q4k_bos,
+    void* x_scratch_bf16,
+    void* y_scratch_bf16
+) {
+    // Fused on-chip Q4_K dequant + BFP16 8x-MAC + runtime-M (64..512) + optional GLU (act_mode=3).
+    // ZERO dequant.xclbin call, ZERO BF16 weight scratch DDR traffic, single partial input sync!
+    try {
+        auto* ctx = static_cast<DeliNpuContext*>(handle);
+        auto& x_buf = *static_cast<buffer<bf16>*>(x_scratch_bf16);
+        auto& y_buf = *static_cast<buffer<bf16>*>(y_scratch_bf16);
+        const Rtm2Geom g = rtm2_pick_geom(M);
+
+        const size_t x_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t);
+        std::memcpy(x_buf.data(), x_bf16_in, x_bytes);
+        x_buf.sync_to_device_range(x_bytes, 0);
+
+        for (uint32_t i = 0; i < n_proj; ++i) {
+            const uint32_t N = N_arr[i];
+            const int act = act_modes[i];
+            auto* app = get_or_build_rtm2_app(ctx, g.covered, K, N, act);
+            if (!app) return -3;
+            auto& w_buf = *static_cast<buffer<uint8_t>*>(qw_q4k_bos[i]);
+            xrt::run r = app->create_run(y_buf, x_buf, w_buf);
+            r.start();
+            ert_cmd_state st = r.wait(std::chrono::milliseconds(15000));
+            ctx->mm_calls++;
+            if (st != ERT_CMD_STATE_COMPLETED) return static_cast<int>(st);
+            const uint32_t Dy = (act == 3) ? (N / 2) : N;
+            const size_t y_bytes = static_cast<size_t>(M) * static_cast<size_t>(Dy) * sizeof(uint16_t);
+            y_buf.sync_from_device_range(y_bytes, 0);
+            std::memcpy(y_bf16_outs[i], y_buf.data(), y_bytes);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "[xdna2_run_q4k_rtm2_multi] exception: " << e.what() << std::endl;
+        return -1;
+    }
+}
+
+static inline uint16_t f32_to_bf16_rn(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+static inline float bf16_to_f32(uint16_t h) {
+    uint32_t u = static_cast<uint32_t>(h) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+} // extern "C"
+
+static inline float fp16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t man = h & 0x03FFu;
+    uint32_t out;
+    if (exp == 0) {
+        if (man == 0) {
+            out = sign;
+        } else {
+            exp = 1;
+            while ((man & 0x0400u) == 0) { man <<= 1; --exp; }
+            man &= 0x03FFu;
+            out = sign | ((exp + 127 - 15) << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (man << 13);
+    } else {
+        out = sign | ((exp + 127 - 15) << 23) | (man << 13);
+    }
+    float f;
+    std::memcpy(&f, &out, 4);
+    return f;
+}
+
+static inline void pack_row_256_to_q4k(
+    const float* vals,
+    uint32_t r,
+    uint8_t* scales,
+    uint8_t* mins,
+    uint8_t* quants,
+    uint16_t* S_out,
+    uint16_t* M_out
+) {
+    float t[8], u[8], t_max = 0.0f, u_max = 0.0f;
+    uint8_t q[256];
+    for (uint32_t g = 0; g < 8; ++g) {
+        const float* vg = vals + g * 32;
+        float lo = vg[0], hi = vg[0];
+        for (uint32_t e = 1; e < 32; ++e) {
+            const float v = vg[e];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        if (lo > 0.0f) lo = 0.0f;
+        t[g] = (hi - lo) * (1.0f / 15.0f);
+        u[g] = -lo;
+        if (t[g] > t_max) t_max = t[g];
+        if (u[g] > u_max) u_max = u[g];
+        const float inv = (t[g] > 0.0f) ? (1.0f / t[g]) : 0.0f;
+        for (uint32_t e = 0; e < 32; ++e) {
+            int qi = static_cast<int>((vg[e] - lo) * inv + 0.5f);
+            q[g * 32 + e] = static_cast<uint8_t>(qi < 0 ? 0 : (qi > 15 ? 15 : qi));
+        }
+    }
+    const uint16_t S16 = f32_to_bf16_rn(t_max * (1.0f / 255.0f));
+    const uint16_t M16 = f32_to_bf16_rn(-(u_max * (1.0f / 255.0f)));
+    const float S_f = bf16_to_f32(S16);
+    const float M_f = -bf16_to_f32(M16);
+    const float inv_S = (S_f > 0.0f) ? (1.0f / S_f) : 0.0f;
+    const float inv_M = (M_f > 0.0f) ? (1.0f / M_f) : 0.0f;
+    S_out[r] = S16;
+    M_out[r] = M16;
+    for (uint32_t g = 0; g < 8; ++g) {
+        int si = static_cast<int>(t[g] * inv_S + 0.5f);
+        int mi = static_cast<int>(u[g] * inv_M + 0.5f);
+        scales[g * 32 + r] = static_cast<uint8_t>(si < 0 ? 0 : (si > 255 ? 255 : si));
+        mins[g * 32 + r]   = static_cast<uint8_t>(mi < 0 ? 0 : (mi > 255 ? 255 : mi));
+    }
+    const uint32_t r_half = r >> 1;
+    const uint32_t shift = (r & 1u) << 2;
+    if (shift == 0) {
+        for (uint32_t c = 0; c < 256; ++c) quants[c * 16 + r_half] = q[c];
+    } else {
+        for (uint32_t c = 0; c < 256; ++c) quants[c * 16 + r_half] |= static_cast<uint8_t>(q[c] << 4);
+    }
+}
+
+template <typename Fn>
+static void parallel_for_blocks(uint32_t total, Fn&& fn) {
+    uint32_t nt = std::thread::hardware_concurrency();
+    if (nt == 0) nt = 4;
+    if (nt > 8) nt = 8;
+    if (total < 8 || nt <= 1) {
+        fn(0, total);
+        return;
+    }
+    if (nt > total) nt = total;
+    std::vector<std::thread> workers;
+    workers.reserve(nt - 1);
+    const uint32_t chunk = (total + nt - 1) / nt;
+    for (uint32_t t = 1; t < nt; ++t) {
+        const uint32_t s = t * chunk;
+        const uint32_t e = (s + chunk < total) ? (s + chunk) : total;
+        if (s < e) workers.emplace_back([&fn, s, e]() { fn(s, e); });
+    }
+    fn(0, (chunk < total) ? chunk : total);
+    for (auto& w : workers) w.join();
+}
+
+extern "C" {
+
+__declspec(dllexport) void xdna2_pack_q4k_from_fp32(
+    uint8_t* dst_reordered,
+    const float* w_fp32,
+    uint32_t N,
+    uint32_t K,
+    uint32_t N_pad,
+    uint32_t K_pad
+) {
+    const uint32_t rb = N_pad / 32;
+    const uint32_t cb = K_pad / 256;
+    constexpr size_t BLK = 4736;
+
+    parallel_for_blocks(rb, [&](uint32_t br_s, uint32_t br_e) {
+        float vals[256];
+        for (uint32_t br = br_s; br < br_e; ++br) {
+            for (uint32_t bc = 0; bc < cb; ++bc) {
+                const size_t dst_idx = (static_cast<size_t>(br / 2) * 2 * cb + static_cast<size_t>(bc) * 2 + (br & 1u)) * BLK;
+                uint8_t* blk = dst_reordered + dst_idx;
+                uint8_t* scales = blk;
+                uint8_t* mins   = blk + 256;
+                uint8_t* quants = blk + 512;
+                uint16_t* S_out = reinterpret_cast<uint16_t*>(blk + 512 + 4096);
+                uint16_t* M_out = S_out + 32;
+                const uint32_t c0 = bc * 256;
+
+                for (uint32_t r = 0; r < 32; ++r) {
+                    const uint32_t row = br * 32 + r;
+                    if (row >= N) {
+                        std::memset(vals, 0, sizeof(vals));
+                    } else {
+                        const float* src = w_fp32 + static_cast<size_t>(row) * K;
+                        if (c0 + 256 <= K) {
+                            std::memcpy(vals, src + c0, 256 * sizeof(float));
+                        } else {
+                            for (uint32_t c = 0; c < 256; ++c) vals[c] = (c0 + c < K) ? src[c0 + c] : 0.0f;
+                        }
+                    }
+                    pack_row_256_to_q4k(vals, r, scales, mins, quants, S_out, M_out);
+                }
+            }
+        }
+    });
+}
+
+static const float* get_ue4m3_lut() {
+    static float lut[256];
+    static bool init = false;
+    if (!init) {
+        for (int x = 0; x < 256; ++x) {
+            if (x == 0 || x == 0x7F) {
+                lut[x] = 0.0f;
+            } else {
+                int exp = (x >> 3) & 0xF;
+                int man = x & 0x7;
+                double raw = (exp == 0) ? std::ldexp(static_cast<double>(man), -9)
+                                        : std::ldexp(1.0 + static_cast<double>(man) / 8.0, exp - 7);
+                lut[x] = static_cast<float>(raw * 0.5);
+            }
+        }
+        init = true;
+    }
+    return lut;
+}
+
+__declspec(dllexport) int xdna2_pack_ggml_to_q4k(
+    uint8_t* dst_reordered,
+    const uint8_t* raw_ggml,
+    int ggml_type,
+    float tensor_scale,
+    uint32_t N,
+    uint32_t K,
+    uint32_t N_pad,
+    uint32_t K_pad
+) {
+    // Direct multi-threaded GGML (NVFP4=40, Q8_0=8, Q5_K=13, Q4_K=12) -> FLM Q4_K (4736 B/tile).
+    // Zero intermediate FP32 matrix allocation; operates strictly on 1 KB L1 stack buffer per row!
+    static constexpr float KVAL_FP4[16] = {
+        0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
+        0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f
+    };
+    const float* ue4m3 = get_ue4m3_lut();
+
+    size_t row_bytes = 0;
+    if (ggml_type == 40)      row_bytes = (K / 64) * 36;   // NVFP4
+    else if (ggml_type == 8)  row_bytes = (K / 32) * 34;   // Q8_0
+    else if (ggml_type == 13) row_bytes = (K / 256) * 176; // Q5_K
+    else if (ggml_type == 12) row_bytes = (K / 256) * 144; // Q4_K
+    else return -1;
+
+    const uint32_t rb = N_pad / 32;
+    const uint32_t cb = K_pad / 256;
+    constexpr size_t BLK = 4736;
+
+    parallel_for_blocks(rb, [&](uint32_t br_s, uint32_t br_e) {
+        float vals[256];
+        for (uint32_t br = br_s; br < br_e; ++br) {
+            for (uint32_t bc = 0; bc < cb; ++bc) {
+                const size_t dst_idx = (static_cast<size_t>(br / 2) * 2 * cb + static_cast<size_t>(bc) * 2 + (br & 1u)) * BLK;
+                uint8_t* blk = dst_reordered + dst_idx;
+                uint8_t* scales = blk;
+                uint8_t* mins   = blk + 256;
+                uint8_t* quants = blk + 512;
+                uint16_t* S_out = reinterpret_cast<uint16_t*>(blk + 512 + 4096);
+                uint16_t* M_out = S_out + 32;
+                const uint32_t c0 = bc * 256;
+
+                for (uint32_t r = 0; r < 32; ++r) {
+                    const uint32_t row = br * 32 + r;
+                    std::memset(vals, 0, sizeof(vals));
+                    if (row < N && c0 < K) {
+                        const uint8_t* rptr = raw_ggml + static_cast<size_t>(row) * row_bytes;
+                        const uint32_t valid = (c0 + 256 <= K) ? 256 : (K - c0);
+                        if (ggml_type == 40) {
+                            // NVFP4: 64 elems per 36-byte block (4 sub-blocks of 16)
+                            const uint32_t nblk = valid / 64;
+                            const uint8_t* bp = rptr + (c0 / 64) * 36;
+                            for (uint32_t b = 0; b < nblk; ++b, bp += 36) {
+                                float* vo = vals + b * 64;
+                                for (uint32_t sb = 0; sb < 4; ++sb) {
+                                    const float d = ue4m3[bp[sb]] * tensor_scale;
+                                    const uint8_t* qs = bp + 4 + sb * 8;
+                                    float* vs = vo + sb * 16;
+                                    for (uint32_t i = 0; i < 8; ++i) {
+                                        const uint8_t qbyte = qs[i];
+                                        vs[i]     = KVAL_FP4[qbyte & 0x0Fu] * d;
+                                        vs[i + 8] = KVAL_FP4[qbyte >> 4]    * d;
+                                    }
+                                }
+                            }
+                        } else if (ggml_type == 8) {
+                            // Q8_0: 32 elems per 34-byte block
+                            const uint32_t nblk = valid / 32;
+                            const uint8_t* bp = rptr + (c0 / 32) * 34;
+                            for (uint32_t b = 0; b < nblk; ++b, bp += 34) {
+                                uint16_t dh;
+                                std::memcpy(&dh, bp, 2);
+                                const float d = fp16_to_f32(dh) * tensor_scale;
+                                const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+                                float* vo = vals + b * 32;
+                                for (uint32_t i = 0; i < 32; ++i) vo[i] = static_cast<float>(qs[i]) * d;
+                            }
+                        } else if (ggml_type == 13 || ggml_type == 12) {
+                            // Q5_K (176 B) or Q4_K (144 B): 256 elems per block (valid == 256)
+                            const size_t bsz = (ggml_type == 13) ? 176 : 144;
+                            const uint8_t* bp = rptr + (c0 / 256) * bsz;
+                            uint16_t dh, dmh;
+                            std::memcpy(&dh, bp, 2);
+                            std::memcpy(&dmh, bp + 2, 2);
+                            const float d = fp16_to_f32(dh) * tensor_scale;
+                            const float dmin = fp16_to_f32(dmh) * tensor_scale;
+                            const uint8_t* scb = bp + 4;
+                            uint8_t sc[8], mn[8];
+                            for (int j = 0; j < 4; ++j) {
+                                sc[j]     = scb[j] & 63;
+                                mn[j]     = scb[j + 4] & 63;
+                                sc[j + 4] = (scb[j + 8] & 0x0F) | ((scb[j] >> 6) << 4);
+                                mn[j + 4] = (scb[j + 8] >> 4)   | ((scb[j + 4] >> 6) << 4);
+                            }
+                            if (ggml_type == 13) {
+                                const uint8_t* qh = bp + 16;
+                                const uint8_t* qs = bp + 48;
+                                for (int j = 0; j < 4; ++j) {
+                                    const float d1 = d * sc[2 * j], m1 = dmin * mn[2 * j];
+                                    const float d2 = d * sc[2 * j + 1], m2 = dmin * mn[2 * j + 1];
+                                    const uint8_t u1 = static_cast<uint8_t>(1u << (2 * j));
+                                    const uint8_t u2 = static_cast<uint8_t>(1u << (2 * j + 1));
+                                    const uint8_t* qj = qs + j * 32;
+                                    float* v1 = vals + (2 * j) * 32;
+                                    float* v2 = vals + (2 * j + 1) * 32;
+                                    for (int i = 0; i < 32; ++i) {
+                                        const int qlo = (qj[i] & 0x0F) + ((qh[i] & u1) ? 16 : 0);
+                                        const int qhi = (qj[i] >> 4)   + ((qh[i] & u2) ? 16 : 0);
+                                        v1[i] = d1 * qlo - m1;
+                                        v2[i] = d2 * qhi - m2;
+                                    }
+                                }
+                            } else {
+                                const uint8_t* qs = bp + 16;
+                                for (int j = 0; j < 4; ++j) {
+                                    const float d1 = d * sc[2 * j], m1 = dmin * mn[2 * j];
+                                    const float d2 = d * sc[2 * j + 1], m2 = dmin * mn[2 * j + 1];
+                                    const uint8_t* qj = qs + j * 32;
+                                    float* v1 = vals + (2 * j) * 32;
+                                    float* v2 = vals + (2 * j + 1) * 32;
+                                    for (int i = 0; i < 32; ++i) {
+                                        v1[i] = d1 * (qj[i] & 0x0F) - m1;
+                                        v2[i] = d2 * (qj[i] >> 4)   - m2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pack_row_256_to_q4k(vals, r, scales, mins, quants, S_out, M_out);
+                }
+            }
+        }
+    });
+    return 0;
+}
+
+__declspec(dllexport) void xdna2_convert_q4_1_reordered_to_q4k(
+    uint8_t* dst_q4k,
+    const uint8_t* src_q4_1,
+    uint32_t N,
+    uint32_t K,
+    uint32_t N_pad
+) {
+    // Direct multi-threaded tile conversion: reordered Q4_1 (5120B/tile) -> reordered Q4_K (4736B/tile).
+    const uint32_t rb = N / 32;
+    const uint32_t rb_pad = N_pad / 32;
+    const uint32_t cb = K / 256;
+    constexpr size_t BLK_Q41 = 5120;
+    constexpr size_t BLK_Q4K = 4736;
+
+    parallel_for_blocks(rb_pad, [&](uint32_t br_s, uint32_t br_e) {
+        for (uint32_t br = br_s; br < br_e; ++br) {
+            for (uint32_t bc = 0; bc < cb; ++bc) {
+                const size_t dst_idx = (static_cast<size_t>(br / 2) * 2 * cb + static_cast<size_t>(bc) * 2 + (br & 1u)) * BLK_Q4K;
+                uint8_t* dst = dst_q4k + dst_idx;
+                if (br >= rb) {
+                    std::memset(dst, 0, BLK_Q4K);
+                    continue;
+                }
+                const size_t src_idx = (static_cast<size_t>(br / 2) * 2 * cb + static_cast<size_t>(bc) * 2 + (br & 1u)) * BLK_Q41;
+                const uint8_t* src = src_q4_1 + src_idx;
+                const uint16_t* d_in = reinterpret_cast<const uint16_t*>(src);
+                const uint16_t* m_in = reinterpret_cast<const uint16_t*>(src + 512);
+                const uint8_t*  q_in = src + 1024;
+
+                uint8_t* scales = dst;
+                uint8_t* mins   = dst + 256;
+                uint8_t* quants = dst + 512;
+                uint16_t* S_out = reinterpret_cast<uint16_t*>(dst + 512 + 4096);
+                uint16_t* M_out = S_out + 32;
+
+                for (uint32_t r = 0; r < 32; ++r) {
+                    float t[8], u[8], t_max = 0.0f, u_max = 0.0f;
+                    uint8_t q_row[256];
+                    const uint32_t rp = r >> 4;
+                    const uint32_t local_r = r & 15u;
+                    const uint32_t byte_i = local_r >> 1;
+                    const uint32_t nib_sh = (local_r & 1u) << 2;
+                    const uint8_t* q_base = q_in + rp * (256 * 8);
+                    for (uint32_t c = 0; c < 256; ++c) {
+                        q_row[c] = (q_base[c * 8 + byte_i] >> nib_sh) & 0x0Fu;
+                    }
+
+                    for (uint32_t g = 0; g < 8; ++g) {
+                        float dg = bf16_to_f32(d_in[g * 32 + r]);
+                        float mg = bf16_to_f32(m_in[g * 32 + r]);
+                        if (mg > 0.0f) {
+                            float hi = mg + 15.0f * dg;
+                            float new_d = hi * (1.0f / 15.0f);
+                            float inv = (new_d > 0.0f) ? (1.0f / new_d) : 0.0f;
+                            for (uint32_t e = 0; e < 32; ++e) {
+                                float wv = static_cast<float>(q_row[g * 32 + e]) * dg + mg;
+                                int qi = static_cast<int>(wv * inv + 0.5f);
+                                q_row[g * 32 + e] = static_cast<uint8_t>(qi < 0 ? 0 : (qi > 15 ? 15 : qi));
+                            }
+                            dg = new_d;
+                            mg = 0.0f;
+                        }
+                        t[g] = dg;
+                        u[g] = -mg;
+                        if (t[g] > t_max) t_max = t[g];
+                        if (u[g] > u_max) u_max = u[g];
+                    }
+
+                    const uint16_t S16 = f32_to_bf16_rn(t_max * (1.0f / 255.0f));
+                    const uint16_t M16 = f32_to_bf16_rn(-(u_max * (1.0f / 255.0f)));
+                    const float S_f = bf16_to_f32(S16);
+                    const float M_f = -bf16_to_f32(M16);
+                    const float inv_S = (S_f > 0.0f) ? (1.0f / S_f) : 0.0f;
+                    const float inv_M = (M_f > 0.0f) ? (1.0f / M_f) : 0.0f;
+                    S_out[r] = S16;
+                    M_out[r] = M16;
+                    for (uint32_t g = 0; g < 8; ++g) {
+                        int si = static_cast<int>(t[g] * inv_S + 0.5f);
+                        int mi = static_cast<int>(u[g] * inv_M + 0.5f);
+                        scales[g * 32 + r] = static_cast<uint8_t>(si < 0 ? 0 : (si > 255 ? 255 : si));
+                        mins[g * 32 + r]   = static_cast<uint8_t>(mi < 0 ? 0 : (mi > 255 ? 255 : mi));
+                    }
+                    const uint32_t r_half = r >> 1;
+                    const uint32_t shift = (r & 1u) << 2;
+                    if (shift == 0) {
+                        for (uint32_t c = 0; c < 256; ++c) quants[c * 16 + r_half] = q_row[c];
+                    } else {
+                        for (uint32_t c = 0; c < 256; ++c) quants[c * 16 + r_half] |= static_cast<uint8_t>(q_row[c] << 4);
+                    }
+                }
+            }
+        }
+    });
 }
 
 __declspec(dllexport) void xdna2_get_stats(

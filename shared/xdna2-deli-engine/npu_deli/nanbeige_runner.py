@@ -13,6 +13,12 @@ from npu_deli.weights import DeliWeightStore
 from npu_deli.xdna2_backend import Xdna2DeliBackend, configure_low_cpu_host
 
 
+def _rms_norm_f32(x: torch.Tensor, weight_f32: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    xf = x if x.dtype == torch.float32 else x.float()
+    var = xf.pow(2).mean(dim=-1, keepdim=True)
+    return xf * torch.rsqrt(var + eps) * weight_f32
+
+
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
     xf = x.float()
     var = xf.pow(2).mean(dim=-1, keepdim=True)
@@ -72,96 +78,145 @@ class NanbeigeNPURunner:
         self.skip_loop_final_norm = bool(cfg.get("skip_loop_final_norm", False))
         self.attn_scaling = self.head_dim ** -0.5
 
+        sc = self.store.scalars
+        self._final_norm_w = sc["model.norm.weight"].float()
+        self._layer_norms = []
+        self._layer_qkv_names = []
+        self._layer_o_names = []
+        self._layer_gu_names = []
+        self._layer_down_names = []
+        for i in range(self.num_layers):
+            pfx = f"model.layers.{i}"
+            self._layer_norms.append((
+                sc[f"{pfx}.input_layernorm.weight"].float(),
+                sc[f"{pfx}.post_attention_layernorm.weight"].float(),
+            ))
+            self._layer_qkv_names.append([
+                f"{pfx}.self_attn.q_proj.weight",
+                f"{pfx}.self_attn.k_proj.weight",
+                f"{pfx}.self_attn.v_proj.weight",
+            ])
+            self._layer_o_names.append(f"{pfx}.self_attn.o_proj.weight")
+            self._layer_gu_names.append((f"{pfx}.mlp.gate_proj.weight", f"{pfx}.mlp.up_proj.weight"))
+            self._layer_down_names.append(f"{pfx}.mlp.down_proj.weight")
+
+        # Fuse Q+K+V (3->1 XRT launch) and native on-NPU SwiGLU (gate+up -> 1 AIE GLU launch!) on mm_rtm2_glu
+        if self.use_npu and self.store._use_rtm2:
+            self.store.fuse_projections(self._layer_qkv_names, drop_originals=self.fast_mode)
+            for gn, un in self._layer_gu_names:
+                self.store.fuse_glu(gn, un, drop_originals=self.fast_mode)
+
+        # Precompute RoPE table up to 4096 positions (grows lazily)
+        self._rope_cos, self._rope_sin = _build_rope(4096, self.head_dim, self.rope_theta, offset=0)
+
+    def _get_rope(self, seq_len: int, offset: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        need = offset + seq_len
+        if need > self._rope_cos.shape[0]:
+            new_len = max(need, self._rope_cos.shape[0] * 2)
+            self._rope_cos, self._rope_sin = _build_rope(new_len, self.head_dim, self.rope_theta, offset=0)
+        return (
+            self._rope_cos[offset : need].unsqueeze(0).unsqueeze(0),
+            self._rope_sin[offset : need].unsqueeze(0).unsqueeze(0),
+        )
+
     def _run_layer(
         self,
         h: torch.Tensor,
         layer_idx: int,
         loop_idx: int,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        kv_cache: Optional[Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]]],
+        cos_b: torch.Tensor,
+        sin_b: torch.Tensor,
+        kv_cache: Optional[Dict[Tuple[int, int], list]],
         hooks: Optional[DeliHookBus],
         use_npu: Optional[bool] = None,
     ) -> torch.Tensor:
         npu = self.use_npu if use_npu is None else use_npu
         active_hooks = None if self.fast_mode else hooks
         B, S, H = h.shape
-        sc = self.store.scalars
-        pfx = f"model.layers.{layer_idx}"
+        in_norm_w, post_norm_w = self._layer_norms[layer_idx]
 
+        h_f = h if h.dtype == torch.float32 else h.float()
         if active_hooks is not None:
-            h = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "resid_pre"), h)
+            h_f = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "resid_pre"), h_f.to(torch.bfloat16)).float()
 
-        residual = h
-        h_norm = _rms_norm(h, sc[f"{pfx}.input_layernorm.weight"], self.rms_eps)
+        residual = h_f
+        h_norm = _rms_norm_f32(h_f, in_norm_w, self.rms_eps)
 
-        # Fused single-input NPU projections for Q, K, V
-        q, k, v = self.store.linear_multi(
-            h_norm,
-            [
-                f"{pfx}.self_attn.q_proj.weight",
-                f"{pfx}.self_attn.k_proj.weight",
-                f"{pfx}.self_attn.v_proj.weight",
-            ],
-            use_npu=npu,
-        )
+        # Fused Q+K+V projection (1 XRT launch on mm_rtm2_glu!)
+        q, k, v = self.store.linear_multi(h_norm, self._layer_qkv_names[layer_idx], use_npu=npu)
 
-        q = q.view(B, S, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = v.view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        q = q.float().view(B, S, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.float().view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = v.float().view(B, S, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-        cos_b = cos.unsqueeze(0).unsqueeze(0).to(dtype=q.dtype)
-        sin_b = sin.unsqueeze(0).unsqueeze(0).to(dtype=q.dtype)
         q = (q * cos_b) + (_rotate_half(q) * sin_b)
         k = (k * cos_b) + (_rotate_half(k) * sin_b)
 
+        # Pre-allocated chunked FP32 KV cache (zero torch.cat per token!)
         if kv_cache is not None:
             key_id = (layer_idx, loop_idx)
-            if key_id in kv_cache:
-                pk, pv = kv_cache[key_id]
-                k = torch.cat([pk, k], dim=2)
-                v = torch.cat([pv, v], dim=2)
-            kv_cache[key_id] = (k, v)
+            entry = kv_cache.get(key_id)
+            if entry is None:
+                cap = max(256, S + 64)
+                kb = torch.empty((B, self.num_kv_heads, cap, self.head_dim), dtype=torch.float32)
+                vb = torch.empty((B, self.num_kv_heads, cap, self.head_dim), dtype=torch.float32)
+                kb[:, :, :S, :] = k
+                vb[:, :, :S, :] = v
+                kv_cache[key_id] = [kb, vb, S]
+                k_full, v_full = k, v
+            else:
+                kb, vb, prev_len = entry
+                new_len = prev_len + S
+                if new_len > kb.shape[2]:
+                    new_cap = max(new_len + 64, kb.shape[2] * 2)
+                    kb_new = torch.empty((B, self.num_kv_heads, new_cap, self.head_dim), dtype=torch.float32)
+                    vb_new = torch.empty((B, self.num_kv_heads, new_cap, self.head_dim), dtype=torch.float32)
+                    kb_new[:, :, :prev_len, :] = kb[:, :, :prev_len, :]
+                    vb_new[:, :, :prev_len, :] = vb[:, :, :prev_len, :]
+                    kb, vb = kb_new, vb_new
+                    entry[0], entry[1] = kb, vb
+                kb[:, :, prev_len:new_len, :] = k
+                vb[:, :, prev_len:new_len, :] = v
+                entry[2] = new_len
+                k_full = kb[:, :, :new_len, :]
+                v_full = vb[:, :, :new_len, :]
+        else:
+            k_full, v_full = k, v
 
-        k_rep = k.repeat_interleave(self.num_kv_groups, dim=1).float()
-        v_rep = v.repeat_interleave(self.num_kv_groups, dim=1).float()
-        qf = q.float()
-        S_q, S_k = qf.shape[2], k_rep.shape[2]
-        scores = torch.matmul(qf, k_rep.transpose(-2, -1)) * self.attn_scaling
+        # Zero-copy GQA Attention in FP32
+        S_q, S_k = q.shape[2], k_full.shape[2]
+        qg = q.view(B, self.num_kv_heads, self.num_kv_groups, S_q, self.head_dim)
+        scores = torch.matmul(qg, k_full.unsqueeze(2).transpose(-2, -1)) * self.attn_scaling
         if S_q > 1:
             q_pos = torch.arange(S_k - S_q, S_k).unsqueeze(1)
             k_pos = torch.arange(S_k).unsqueeze(0)
-            scores = scores.masked_fill((k_pos > q_pos).unsqueeze(0).unsqueeze(0), float("-inf"))
+            scores = scores.masked_fill((k_pos > q_pos).view(1, 1, 1, S_q, S_k), float("-inf"))
         attn_w = F.softmax(scores, dim=-1)
-        attn_out = torch.matmul(attn_w, v_rep).transpose(1, 2).contiguous().reshape(B, S, self.num_heads * self.head_dim)
+        attn_out = torch.matmul(attn_w, v_full.unsqueeze(2)).view(B, self.num_heads, S_q, self.head_dim)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(B, S, self.num_heads * self.head_dim)
 
         # o_proj
-        attn_out = self.store.linear(attn_out.to(torch.bfloat16), f"{pfx}.self_attn.o_proj.weight", act_mode=0, use_npu=npu)
+        attn_out = self.store.linear(attn_out, self._layer_o_names[layer_idx], act_mode=0, use_npu=npu).float()
         if active_hooks is not None:
-            attn_out = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "attn_out"), attn_out)
-        h = (residual.float() + attn_out.float()).to(torch.bfloat16)
+            attn_out = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "attn_out"), attn_out.to(torch.bfloat16)).float()
+        h_f = residual + attn_out
 
         if active_hooks is not None:
-            h = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "resid_mid"), h)
+            h_f = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "resid_mid"), h_f.to(torch.bfloat16)).float()
 
-        residual = h
-        h_norm = _rms_norm(h, sc[f"{pfx}.post_attention_layernorm.weight"], self.rms_eps)
-        # Fused single-input NPU projections for gate (with on-NPU SiLU act_mode=2) & up!
-        gate, up = self.store.linear_multi(
-            h_norm,
-            [f"{pfx}.mlp.gate_proj.weight", f"{pfx}.mlp.up_proj.weight"],
-            act_modes=[2, 0],
-            use_npu=npu,
-        )
-        mlp_in = (gate.float() * up.float()).to(torch.bfloat16)
-        mlp_out = self.store.linear(mlp_in, f"{pfx}.mlp.down_proj.weight", act_mode=0, use_npu=npu)
+        residual = h_f
+        h_norm = _rms_norm_f32(h_f, post_norm_w, self.rms_eps)
+        # Native on-NPU fused SwiGLU (silu(gate) * up inside AIE cores, 1 launch, half output sync!)
+        gn, un = self._layer_gu_names[layer_idx]
+        mlp_in = self.store.linear_glu(h_norm, gn, un, use_npu=npu)
+        mlp_out = self.store.linear(mlp_in, self._layer_down_names[layer_idx], act_mode=0, use_npu=npu).float()
         if active_hooks is not None:
-            mlp_out = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "mlp_out"), mlp_out)
-        h = (residual.float() + mlp_out.float()).to(torch.bfloat16)
+            mlp_out = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "mlp_out"), mlp_out.to(torch.bfloat16)).float()
+        h_f = residual + mlp_out
 
         if active_hooks is not None:
-            h = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "resid_post"), h)
-        return h
+            h_f = active_hooks.emit(SliceSite("recurrent", layer_idx, loop_idx, "resid_post"), h_f.to(torch.bfloat16)).float()
+        return h_f
 
     @torch.no_grad()
     def forward(
@@ -169,31 +224,31 @@ class NanbeigeNPURunner:
         input_ids: torch.Tensor,
         n_loops: Optional[int] = None,
         hooks: Optional[DeliHookBus] = None,
-        kv_cache: Optional[Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]]] = None,
+        kv_cache: Optional[Dict[Tuple[int, int], list]] = None,
         pos_offset: int = 0,
         last_token_logits_only: bool = True,
         use_npu: Optional[bool] = None,
     ) -> torch.Tensor:
         B, S = input_ids.shape
         loops = self.default_loops if n_loops is None else n_loops
-        cos, sin = _build_rope(S, self.head_dim, self.rope_theta, offset=pos_offset)
-        h = self.store.embed(input_ids)
-        norm_w = self.store.scalars["model.norm.weight"]
+        cos_b, sin_b = self._get_rope(S, pos_offset)
+        h = self.store.embed(input_ids).float()
+        norm_w = self._final_norm_w
 
         for loop_idx in range(loops):
             if hooks is not None:
-                h = hooks.emit(SliceSite("loop_entry", -1, loop_idx, "loop_boundary"), h)
+                h = hooks.emit(SliceSite("loop_entry", -1, loop_idx, "loop_boundary"), h.to(torch.bfloat16)).float()
             for layer_idx in range(self.num_layers):
-                h = self._run_layer(h, layer_idx, loop_idx, cos, sin, kv_cache, hooks, use_npu=use_npu)
+                h = self._run_layer(h, layer_idx, loop_idx, cos_b, sin_b, kv_cache, hooks, use_npu=use_npu)
             if not self.skip_loop_final_norm:
-                h = _rms_norm(h, norm_w, self.rms_eps)
+                h = _rms_norm_f32(h, norm_w, self.rms_eps)
             if hooks is not None:
-                h = hooks.emit(SliceSite("loop_exit", -1, loop_idx, "loop_boundary"), h)
+                h = hooks.emit(SliceSite("loop_exit", -1, loop_idx, "loop_boundary"), h.to(torch.bfloat16)).float()
 
         if self.skip_loop_final_norm:
-            h = _rms_norm(h, norm_w, self.rms_eps)
+            h = _rms_norm_f32(h, norm_w, self.rms_eps)
         if hooks is not None:
-            h = hooks.emit(SliceSite("final_norm", -1, -1, "final_norm"), h)
+            h = hooks.emit(SliceSite("final_norm", -1, -1, "final_norm"), h.to(torch.bfloat16)).float()
 
         h_for_head = h[:, -1:, :] if last_token_logits_only else h
         npu = self.use_npu if use_npu is None else use_npu
@@ -208,12 +263,12 @@ class NanbeigeNPURunner:
     ) -> NanbeigeLoopCheckpoint:
         """Run loop 0 once and cache its post-norm boundary state for fast loop-1+ interventions."""
         B, S = input_ids.shape
-        cos, sin = _build_rope(S, self.head_dim, self.rope_theta, offset=0)
-        h = self.store.embed(input_ids)
+        cos_b, sin_b = self._get_rope(S, 0)
+        h = self.store.embed(input_ids).float()
         for layer_idx in range(self.num_layers):
-            h = self._run_layer(h, layer_idx, 0, cos, sin, None, hooks, use_npu=use_npu)
+            h = self._run_layer(h, layer_idx, 0, cos_b, sin_b, None, hooks, use_npu=use_npu)
         if not self.skip_loop_final_norm:
-            h = _rms_norm(h, self.store.scalars["model.norm.weight"], self.rms_eps)
+            h = _rms_norm_f32(h, self._final_norm_w, self.rms_eps)
         return NanbeigeLoopCheckpoint(h_after_loop0=h, seq_len=S)
 
     @torch.no_grad()
@@ -226,23 +281,23 @@ class NanbeigeNPURunner:
         use_npu: Optional[bool] = None,
     ) -> torch.Tensor:
         """Replay loops 1..extra_loops from a cached loop-0 checkpoint (2x faster BPD sweeps)."""
-        cos, sin = _build_rope(ckpt.seq_len, self.head_dim, self.rope_theta, offset=0)
-        h = ckpt.h_after_loop0.clone()
-        norm_w = self.store.scalars["model.norm.weight"]
+        cos_b, sin_b = self._get_rope(ckpt.seq_len, 0)
+        h = ckpt.h_after_loop0.float().clone()
+        norm_w = self._final_norm_w
         for k in range(extra_loops):
             loop_idx = 1 + k
             if hooks is not None:
-                h = hooks.emit(SliceSite("loop_entry", -1, loop_idx, "loop_boundary"), h)
+                h = hooks.emit(SliceSite("loop_entry", -1, loop_idx, "loop_boundary"), h.to(torch.bfloat16)).float()
             for layer_idx in range(self.num_layers):
-                h = self._run_layer(h, layer_idx, loop_idx, cos, sin, None, hooks, use_npu=use_npu)
+                h = self._run_layer(h, layer_idx, loop_idx, cos_b, sin_b, None, hooks, use_npu=use_npu)
             if not self.skip_loop_final_norm:
-                h = _rms_norm(h, norm_w, self.rms_eps)
+                h = _rms_norm_f32(h, norm_w, self.rms_eps)
             if hooks is not None:
-                h = hooks.emit(SliceSite("loop_exit", -1, loop_idx, "loop_boundary"), h)
+                h = hooks.emit(SliceSite("loop_exit", -1, loop_idx, "loop_boundary"), h.to(torch.bfloat16)).float()
         if self.skip_loop_final_norm:
-            h = _rms_norm(h, norm_w, self.rms_eps)
+            h = _rms_norm_f32(h, norm_w, self.rms_eps)
         if hooks is not None:
-            h = hooks.emit(SliceSite("final_norm", -1, -1, "final_norm"), h)
+            h = hooks.emit(SliceSite("final_norm", -1, -1, "final_norm"), h.to(torch.bfloat16)).float()
         h_for_head = h[:, -1:, :] if last_token_logits_only else h
         npu = self.use_npu if use_npu is None else use_npu
         return self.store.lm_head(h_for_head, use_npu=npu)
@@ -259,13 +314,13 @@ class NanbeigeNPURunner:
     ) -> torch.Tensor:
         """Deli-slice replay of ONLY layers[start_layer..num_layers-1] + final norm + lm_head!"""
         B, S, _ = h_in.shape
-        cos, sin = _build_rope(S, self.head_dim, self.rope_theta, offset=0)
-        h = h_in.clone()
+        cos_b, sin_b = self._get_rope(S, 0)
+        h = h_in.float().clone()
         for layer_idx in range(start_layer, self.num_layers):
-            h = self._run_layer(h, layer_idx, loop_idx, cos, sin, None, hooks, use_npu=use_npu)
-        h = _rms_norm(h, self.store.scalars["model.norm.weight"], self.rms_eps)
+            h = self._run_layer(h, layer_idx, loop_idx, cos_b, sin_b, None, hooks, use_npu=use_npu)
+        h = _rms_norm_f32(h, self._final_norm_w, self.rms_eps)
         if hooks is not None:
-            h = hooks.emit(SliceSite("final_norm", -1, -1, "final_norm"), h)
+            h = hooks.emit(SliceSite("final_norm", -1, -1, "final_norm"), h.to(torch.bfloat16)).float()
         h_for_head = h[:, -1:, :] if last_token_logits_only else h
         npu = self.use_npu if use_npu is None else use_npu
         return self.store.lm_head(h_for_head, use_npu=npu)

@@ -46,7 +46,11 @@ class DeliWeightStore:
         )
 
         self._q4_bos: Dict[str, Xdna2U8Buffer] = {}
-        self._lm_head_chunks: list[tuple[int, int, Xdna2U8Buffer]] = []
+        self._q4_npad: Dict[str, int] = {}
+        self._fused_bos: Dict[tuple[str, ...], tuple[Xdna2U8Buffer, int, list[tuple[int, int]]]] = {}
+        self._glu_bos: Dict[tuple[str, str], tuple[Xdna2U8Buffer, int, int]] = {}
+        self._lm_head_chunks: list[tuple[int, int, int, Xdna2U8Buffer]] = []
+        self._use_rtm2: bool = bool(self.backend is not None and getattr(self.backend, "has_rtm2", False))
 
         if self.backend is not None and preload_npu_bos:
             self._preload_all_bos()
@@ -62,28 +66,44 @@ class DeliWeightStore:
         assert self.backend is not None
         for name in self.manifest["q4_matrices"]:
             if name == "lm_head.weight":
-                self._preload_lm_head_chunks(chunk_rows=8192)
+                self._preload_lm_head_chunks(chunk_rows=32768 if self._use_rtm2 else 8192)
                 continue
             view, N, K = self._raw_q4_slice(name)
-            bo = self.backend.alloc_u8(view.size)
-            bo.copy_from(view)
-            self._q4_bos[name] = bo
+            if self._use_rtm2:
+                N_pad = ((N + 511) // 512) * 512
+                q4k = self.backend.convert_q4_1_reordered_to_q4k(view, N, K, N_pad)
+                bo = self.backend.alloc_u8(q4k.size)
+                bo.copy_from(q4k)
+                self._q4_bos[name] = bo
+                self._q4_npad[name] = N_pad
+            else:
+                bo = self.backend.alloc_u8(view.size)
+                bo.copy_from(view)
+                self._q4_bos[name] = bo
+                self._q4_npad[name] = N
 
     def _preload_lm_head_chunks(self, chunk_rows: int = 8192) -> None:
         assert self.backend is not None
         view, N, K = self._raw_q4_slice("lm_head.weight")
         # Each 64 rows = 2 vertical_blocks * (K/256) * 5120 bytes
         bytes_per_row = (K // 256) * 5120 // 32
-        assert chunk_rows % 128 == 0
+        assert chunk_rows % 512 == 0
         self._lm_head_chunks.clear()
         for r0 in range(0, N, chunk_rows):
             r1 = min(r0 + chunk_rows, N)
             nr = r1 - r0
             b0 = r0 * bytes_per_row
             b1 = r1 * bytes_per_row
-            bo = self.backend.alloc_u8(b1 - b0)
-            bo.copy_from(view[b0:b1])
-            self._lm_head_chunks.append((r0, nr, bo))
+            if self._use_rtm2:
+                nr_pad = ((nr + 511) // 512) * 512
+                q4k = self.backend.convert_q4_1_reordered_to_q4k(view[b0:b1], nr, K, nr_pad)
+                bo = self.backend.alloc_u8(q4k.size)
+                bo.copy_from(q4k)
+                self._lm_head_chunks.append((r0, nr, nr_pad, bo))
+            else:
+                bo = self.backend.alloc_u8(b1 - b0)
+                bo.copy_from(view[b0:b1])
+                self._lm_head_chunks.append((r0, nr, nr, bo))
 
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Exact Q8_0 embedding lookup -> BF16 [B, S, H]."""
@@ -128,7 +148,13 @@ class DeliWeightStore:
 
         if use_npu and self.backend is not None:
             bo = self._q4_bos[name]
-            y2d = self.backend.linear_batched_q4_1(x2d, bo, K, N, act_mode=act_mode)
+            if self._use_rtm2:
+                N_pad = self._q4_npad[name]
+                y2d = self.backend.linear_multi_rtm2(x2d, [(bo, N_pad, act_mode)], K)[0]
+                if N_pad != N:
+                    y2d = y2d[:, :N]
+            else:
+                y2d = self.backend.linear_batched_q4_1(x2d, bo, K, N, act_mode=act_mode)
         else:
             w = self.dequant_matrix_cpu(name).to(torch.bfloat16)
             y2d = (x2d.to(torch.bfloat16).float() @ w.float().T)
@@ -136,6 +162,85 @@ class DeliWeightStore:
                 y2d = torch.nn.functional.silu(y2d)
             y2d = y2d.to(torch.bfloat16)
         return y2d.reshape(*orig_shape[:-1], N)
+
+    def fuse_projections(self, groups: list[list[str]], drop_originals: bool = True) -> int:
+        """Concatenate sibling Q4_K BOs along N into a single XRT BO (3-4 launches -> 1 launch on mm_rtm2_glu)."""
+        if not (self._use_rtm2 and self.backend is not None):
+            return 0
+        fused_count = 0
+        for grp in groups:
+            key = tuple(grp)
+            if key in self._fused_bos or not all(n in self._q4_bos for n in grp):
+                continue
+            Ks = {self.manifest["q4_matrices"][n]["shape"][1] for n in grp}
+            if len(Ks) != 1:
+                continue
+            parts = []
+            slices: list[tuple[int, int]] = []
+            total_npad = 0
+            for n in grp:
+                bo = self._q4_bos[n]
+                N_orig = self.manifest["q4_matrices"][n]["shape"][0]
+                N_pad = self._q4_npad[n]
+                parts.append(bo.view)
+                slices.append((N_orig, N_pad))
+                total_npad += N_pad
+            concat = np.concatenate(parts)
+            fbo = self.backend.alloc_u8(concat.size)
+            fbo.copy_from(concat)
+            self._fused_bos[key] = (fbo, total_npad, slices)
+            if drop_originals:
+                for n in grp:
+                    self._q4_bos.pop(n).close()
+            fused_count += 1
+        return fused_count
+
+    def fuse_glu(self, gate_name: str, up_name: str, drop_originals: bool = True) -> bool:
+        """Interleave [up_32, gate_32] Q4_K blocks into ONE BO for native on-NPU SwiGLU (act_mode=3, cos=0.999999)."""
+        if not (self._use_rtm2 and self.backend is not None):
+            return False
+        key = (gate_name, up_name)
+        if key in self._glu_bos or gate_name not in self._q4_bos or up_name not in self._q4_bos:
+            return False
+        Ng, Kg = self.manifest["q4_matrices"][gate_name]["shape"]
+        Nu, Ku = self.manifest["q4_matrices"][up_name]["shape"]
+        N_pad = self._q4_npad[gate_name]
+        if Ng != Nu or Kg != Ku or N_pad != self._q4_npad[up_name] or (N_pad % 64) != 0:
+            return False
+        cb = Kg // 256
+        b_g = self._q4_bos[gate_name].view
+        b_u = self._q4_bos[up_name].view
+        g32 = b_g.reshape(N_pad // 64, cb, 2, 4736).transpose(0, 2, 1, 3).reshape(N_pad // 32, cb, 4736)
+        u32 = b_u.reshape(N_pad // 64, cb, 2, 4736).transpose(0, 2, 1, 3).reshape(N_pad // 32, cb, 4736)
+        inter = np.stack([u32, g32], axis=2).reshape(-1)
+        fbo = self.backend.alloc_u8(inter.size)
+        fbo.copy_from(inter)
+        self._glu_bos[key] = (fbo, Ng, 2 * N_pad)
+        if drop_originals:
+            self._q4_bos.pop(gate_name).close()
+            self._q4_bos.pop(up_name).close()
+        return True
+
+    def linear_glu(
+        self,
+        x: torch.Tensor,
+        gate_name: str,
+        up_name: str,
+        use_npu: bool = True,
+    ) -> torch.Tensor:
+        """Execute fused SwiGLU: silu(X @ W_gate^T) * (X @ W_up^T) in ONE XDNA2 AIE kernel launch."""
+        orig_shape = x.shape
+        K = orig_shape[-1]
+        x2d = x.reshape(-1, K)
+        key = (gate_name, up_name)
+        if use_npu and self.backend is not None and key in self._glu_bos:
+            fbo, N_orig, N_total = self._glu_bos[key]
+            y2d = self.backend.linear_multi_rtm2(x2d, [(fbo, N_total, 3)], K)[0]
+            if y2d.shape[-1] != N_orig:
+                y2d = y2d[:, :N_orig]
+            return y2d.reshape(*orig_shape[:-1], N_orig)
+        gate, up = self.linear_multi(x, [gate_name, up_name], act_modes=[2, 0], use_npu=use_npu)
+        return (gate.float() * up.float()).to(torch.bfloat16)
 
     def linear_multi(
         self,
@@ -150,13 +255,31 @@ class DeliWeightStore:
         x2d = x.reshape(-1, K)
         acts = act_modes if act_modes is not None else [0] * len(names)
         if use_npu and self.backend is not None:
+            key = tuple(names)
+            if self._use_rtm2 and key in self._fused_bos and all(a == 0 for a in acts):
+                fbo, total_npad, slices = self._fused_bos[key]
+                y_cat = self.backend.linear_multi_rtm2(x2d, [(fbo, total_npad, 0)], K)[0]
+                outs: list[torch.Tensor] = []
+                off = 0
+                for N_orig, N_pad in slices:
+                    outs.append(y_cat[:, off : off + N_orig].reshape(*orig_shape[:-1], N_orig))
+                    off += N_pad
+                return outs
             projs = []
+            orig_Ns = []
             for name, act in zip(names, acts):
                 N, K_w = self.manifest["q4_matrices"][name]["shape"]
                 assert K == K_w, f"{name}: input K={K} != weight K={K_w}"
-                projs.append((self._q4_bos[name], N, act))
-            outs = self.backend.linear_multi_fast(x2d, projs, K)
-            return [y.reshape(*orig_shape[:-1], y.shape[-1]) for y in outs]
+                orig_Ns.append(N)
+                projs.append((self._q4_bos[name], self._q4_npad[name], act))
+            if self._use_rtm2:
+                outs = self.backend.linear_multi_rtm2(x2d, projs, K)
+            else:
+                outs = self.backend.linear_multi_fast(x2d, projs, K)
+            return [
+                (y[:, :N] if y.shape[-1] != N else y).reshape(*orig_shape[:-1], N)
+                for y, N in zip(outs, orig_Ns)
+            ]
         return [self.linear(x, name, act_mode=act, use_npu=False) for name, act in zip(names, acts)]
 
     def lm_head(self, x: torch.Tensor, use_npu: bool = True) -> torch.Tensor:
@@ -170,10 +293,13 @@ class DeliWeightStore:
 
         out = torch.empty((M, N), dtype=torch.float32)
         if use_npu and self.backend is not None:
-            projs = [(bo, nr, 0) for _, nr, bo in self._lm_head_chunks]
-            chunks = self.backend.linear_multi_fast(x2d, projs, K)
-            for (r0, nr, _), y_chunk in zip(self._lm_head_chunks, chunks):
-                out[:, r0 : r0 + nr] = y_chunk.float()
+            projs = [(bo, nr_pad, 0) for _, _, nr_pad, bo in self._lm_head_chunks]
+            if self._use_rtm2:
+                chunks = self.backend.linear_multi_rtm2(x2d, projs, K)
+            else:
+                chunks = self.backend.linear_multi_fast(x2d, projs, K)
+            for (r0, nr, _, _), y_chunk in zip(self._lm_head_chunks, chunks):
+                out[:, r0 : r0 + nr] = y_chunk[:, :nr].float()
         else:
             chunk = 8192
             xf = x2d.to(torch.bfloat16).float()
@@ -187,7 +313,13 @@ class DeliWeightStore:
         for bo in self._q4_bos.values():
             bo.close()
         self._q4_bos.clear()
-        for _, _, bo in self._lm_head_chunks:
+        for fbo, _, _ in self._fused_bos.values():
+            fbo.close()
+        self._fused_bos.clear()
+        for fbo, _, _ in self._glu_bos.values():
+            fbo.close()
+        self._glu_bos.clear()
+        for _, _, _, bo in self._lm_head_chunks:
             bo.close()
         self._lm_head_chunks.clear()
         if getattr(self, "_w_mm", None):

@@ -4,28 +4,29 @@ AMD Ryzen AI XDNA2 (Strix Point, `aie2p`, 32 cores) local NPU runners, converter
 
 ## Folder Layout (Sorted by Model)
 
-| Folder | Model Family | Architecture & Execution Path |
-|---|---|---|
-| [`models/bonsai/`](models/bonsai/) | **Bonsai Qwen / Bonsai 2 / Bonsai 2.5** (`1.7B–27B`, ternary/1-bit GGUF) | GGUF → Q4NX packer + FastFlowLM XDNA2 runtime |
-| [`models/dory-1.0-4b/`](models/dory-1.0-4b/) | **NVIDIA-Nemotron-Labs-Dory1.0-4B** | Looped nGPT I-R-O (`8 + 16×T + 8`) deli-sliced on XDNA2 (`dequant.xclbin` + `mm.xclbin`), OpenAI/Goose tool-calling server + *The Glass Loom* storyworld |
-| [`models/nanbeige-4.2-3b/`](models/nanbeige-4.2-3b/) | **Nanbeige4.2-3B** | 32-layer dense transformer deli-sliced on XDNA2 (`dequant.xclbin` + `mm.xclbin`) with tail-slice intervention hooks |
-| [`models/inkling-2-mini/`](models/inkling-2-mini/) | **Inkling-2-Mini ("Inky Mini")** (`128×1.8B` MoE + 3-loop `inkling2_loop`) | GGUF reader (`Q8_0` + `MXFP4` experts) + XDNA2 deli-sliced NPU adapter with `K`-aligned padding & MoE expert dispatch |
-| [`shared/xdna2-deli-engine/`](shared/xdna2-deli-engine/) | **Shared XDNA2 Deli Engine** | Plain-C MSVC bridge (`xdna2_deli_npu.cpp`), Python ctypes XRT driver, Q4_1 quantizer/reorderer, deli hook bus, OpenAI/Goose HTTP server |
+| Folder | Model Family | Architecture & Execution Path | Optimized Vanilla Decode TPS (`turbo`) |
+|---|---|---|---:|
+| [`models/bonsai/`](models/bonsai/) | **Bonsai Qwen / Bonsai 2 / Bonsai 2.5** (`1.7B–27B`) | GGUF → Q4NX packer + FastFlowLM fused XDNA2 runtime (`--pmode turbo`) | **`28.48`** (2B) / **`15.97`** (4B) / **`9.49`** (9B) / **`2.11`** (27B) |
+| [`models/nanbeige-4.2-3b/`](models/nanbeige-4.2-3b/) | **Nanbeige4.2-3B** (`22×T` looped) | Fused `mm_rtm2_glu.xclbin` (Q4_K + BFP16 8×-MAC + fused QKV + **native on-NPU SwiGLU**) + deli tail-slice hooks | **`6.88`** (`loops=1`, `182.5` pf) / **`3.76`** (`loops=2`, `94.6` pf) |
+| [`models/dory-1.0-4b/`](models/dory-1.0-4b/) | **NVIDIA-Nemotron-Labs-Dory1.0-4B** (`8+16×T+8` nGPT) | Fused `mm_rtm2_glu.xclbin` (Q4_K + BFP16 8×-MAC + fused QKVG/GU BOs) + OpenAI/Goose server + *The Glass Loom* | **`4.93`** (`loops=1`, `113.1` pf) / **`2.91`** (`loops=2`, `74.4` pf) |
+| [`models/inkling-2-mini/`](models/inkling-2-mini/) | **Inkling-2-Mini ("Inky Mini")** (`128×1.8B` MoE + `3`-loop) | Direct GGUF (`NVFP4`/`Q5_K`/`Q8_0`) → multi-threaded C++ Q4_K packer + `mm_rtm2_glu` + FLM native backend | **`0.257`** (`p=1`, `gguf-fast`) / **`0.174`** (`p=3`, `gguf-fast`) |
+| [`shared/xdna2-deli-engine/`](shared/xdna2-deli-engine/) | **Shared XDNA2 Deli Engine** | Plain-C MSVC bridge (`xdna2_deli_npu.cpp`), fused `mm_rtm2_glu` & legacy `dequant+mm` drivers, C++ Q4_K/GGML packers, deli hook bus, OpenAI/Goose server | — |
+| [`benchmarks/`](benchmarks/) | **Vanilla Rollout TPS Benchmarks** | Reproducible before-vs-after TPS suite & JSON results across all models (`0 MiB` GPU VRAM) | See [`benchmarks/README.md`](benchmarks/README.md) |
 
 ## Execution Modes
 
-| Mode | Flag | Target Workload | Host CPU Usage (Measured on Dory 1.0-4B) |
+| Mode | Flag | Target Workload | Host CPU Usage & Performance |
 |---|---|---|---|
-| **Fast / Non-Mechinterp** | `--mode fast` (default in `openai_server.py`) / `fast_npu.py` | Pure RAM + AMD XDNA2 NPU inference (no deli-slicing hooks, fused C++ multi-projection partial BO sync, `1` passive host thread; native fused FLM xclbins for Bonsai & Inkling-2-Mini) | **`0.22` CPU cores** on decode (**18× lower**), **`0.58` CPU cores** on prefill (**7.6× lower**), **`0 MiB` GPU VRAM** |
-| **Mechinterp / Deli-Sliced** | `--mode mechinterp` / `fast_mode=False` | BPD probing, activation patching, loop-depth & steering sweeps with `DeliHookBus` at every projection boundary | `3.95–4.43` CPU cores (multi-thread PyTorch hooks), **`0 MiB` GPU VRAM** |
+| **Fast / Non-Mechinterp** | `--mode fast` (default in `openai_server.py`) / `fast_npu.py` | Pure RAM + AMD XDNA2 NPU inference: fused `mm_rtm2_glu.xclbin`, fused-N sibling BOs, native on-NPU SwiGLU, XDNA2 `turbo` clock mode, pre-allocated FP32 KV cache, `1` passive host thread | **`0.36–0.55` CPU cores**, **`0 MiB` GPU VRAM**, **~20–22× faster decode** vs legacy `dequant+mm` (`3.8–6.9 tok/s` Nanbeige, `2.9–4.9 tok/s` Dory) |
+| **Mechinterp / Deli-Sliced** | `--mode mechinterp` / `fast_mode=False` | BPD probing, activation patching, loop-depth & steering sweeps with `DeliHookBus` at every projection boundary | Full `DeliHookBus` hooks + **`113–182 tok/s`** batched 256-token prefill on `mm_rtm2_glu`, **`0 MiB` GPU VRAM** |
 
 ## Quick Setup
 
-1. Install AMD Ryzen AI / XRT NPU drivers (`xrt_coreutil.dll`) and FastFlowLM signed AIE2P xclbins (`FLM_DIR` / `NPU_DELI_FLM_DIR`).
+1. Install AMD Ryzen AI / XRT NPU drivers (`xrt_coreutil.dll`, `xrt-smi`) and FastFlowLM signed AIE2P xclbins (`FLM_DIR` / `NPU_DELI_FLM_DIR`, including `D3-Edge-NPU2\mm_rtm2_glu.xclbin`).
 2. Build the native C++ deli bridge once:
    ```cmd
    cd shared\xdna2-deli-engine\native
    set FLM_DIR=C:\path\to\flm\extracted
    build.cmd
    ```
-3. See each model folder's `README.md` for conversion, live NPU execution, and Goose/OpenAI serving commands.
+3. See each model folder's `README.md` and [`benchmarks/README.md`](benchmarks/README.md) for conversion, live NPU execution, benchmarking, and Goose/OpenAI serving commands.

@@ -212,11 +212,29 @@ class Inkling2NPURunner:
         gu_name = f"blk.{ip}.ffn_gate_up_exps.weight"
         dn_name = f"blk.{ip}.ffn_down_exps.weight"
 
-        # Group tokens by active expert so batched prefill saturates XDNA2 M=256 tiles per expert!
+        # Decode fast path (T == 1): all top-k active experts share the exact same input vector,
+        # so dispatch all gate_up projections in a single fused C++ NPU call (1 input sync instead of 8!).
         out = torch.zeros((T, H), dtype=torch.float32)
-        unique_experts = torch.unique(topk_idx).tolist()
         beta = self.situ_beta
         lb = self.situ_linear_beta
+
+        if T == 1 and use_npu:
+            exps = topk_idx[0].tolist()
+            ws = topk_w[0].tolist()
+            gus = self.store.linear_experts_multi(cur, gu_name, exps, use_npu=True)
+            for e, w_s, gu in zip(exps, ws, gus):
+                gate = gu[:, : self.expert_ff]
+                up = gu[:, self.expert_ff :]
+                act = (beta * torch.tanh(gate / beta)) * torch.sigmoid(gate)
+                if lb > 0.0:
+                    up = lb * torch.tanh(up / lb)
+                mid = act * up
+                dn = self.store.linear_expert(mid, dn_name, e, use_npu=True)
+                out += dn * w_s
+            return out
+
+        # Group tokens by active expert so batched prefill saturates XDNA2 runtime-M tiles per expert!
+        unique_experts = torch.unique(topk_idx).tolist()
 
         for e in unique_experts:
             tok_pos, slot_pos = torch.where(topk_idx == e)

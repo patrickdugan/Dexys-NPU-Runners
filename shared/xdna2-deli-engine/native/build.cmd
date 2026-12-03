@@ -14,7 +14,7 @@ cl.exe /nologo /LD /O2 /MD /EHsc /std:c++20 ^
     /Fo"%BUILD_DIR%\xdna2_deli_npu.obj" ^
     /Fe"%BUILD_DIR%\xdna2_deli_npu.dll" ^
     /link /LIBPATH:"%BUILD_DIR%" ^
-    xrt_coreutil.lib lm_head.lib nanbeige_npu.lib gemm.lib dequant.lib
+    xrt_coreutil.lib lm_head.lib nanbeige_npu.lib gemm.lib dequant.lib d3_npu.lib
 if errorlevel 1 exit /b 1
 
 echo BUILD OK: %BUILD_DIR%\xdna2_deli_npu.dll
