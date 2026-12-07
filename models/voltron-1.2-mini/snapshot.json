@@ -1,0 +1,94 @@
+{
+  "repo": "Akahsizrr/voltron-1.2-mini",
+  "revision": "431f1a60399517f28948114cc4e4655f73cda537",
+  "files": {
+    ".gitattributes": {
+      "bytes": 1626,
+      "sha256": "52eaa8bc1b0ed68ea36b7ad4fd2bce274b26e84c44910707c5582dbf6dfd6b93"
+    },
+    "__init__.py": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "benchmark_chart.png": {
+      "bytes": 260873,
+      "sha256": "3a4aaea6d0e7d838e04961f932ea3fcd138f6831bec9d629d6cbf740ae73a80e"
+    },
+    "chat_template.jinja": {
+      "bytes": 12129,
+      "sha256": "f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818"
+    },
+    "config.json": {
+      "bytes": 1485,
+      "sha256": "2b5424a53b9b3e9802aba5ee060f0c137df4716ea3f49093f5b8f0302bd984de"
+    },
+    "configuration_lfm3.py": {
+      "bytes": 6113,
+      "sha256": "176cced35657aedfea7d7002221360582d1c05fcaca882c21508bc3a73b282e5"
+    },
+    "generation_config.json": {
+      "bytes": 328,
+      "sha256": "cd2918a99fc39605f1914ca65fe8cea03b1c23dede848d3c8065ac9b211438eb"
+    },
+    "lfm3_conv.py": {
+      "bytes": 8532,
+      "sha256": "80d4a985382a22774212759248a6b4c737bfbf9c2a47b3dd7f797dda748e4bb4"
+    },
+    "model.safetensors": {
+      "bytes": 3981923624,
+      "sha256": "994f2161cfe30ba15fdbc6357135d3c289635f060b6a37147c6ec49da61e602b"
+    },
+    "modeling_lfm3.py": {
+      "bytes": 42359,
+      "sha256": "e8cd5254ea99ce6bd731b57b10908c2e8b5010ce8315341f895a38484885eeab"
+    },
+    "ngram_mmap/dense_meta.pt": {
+      "bytes": 113458274,
+      "sha256": "0faad0a7c4fa0ce7c40f70535f9508c26e21c3aa8b19ffb52bc5b36169f60c17"
+    },
+    "ngram_mmap/layer_0_embed.pt": {
+      "bytes": 403196288,
+      "sha256": "648c0984c3f35642bcd7a1e0808d894e21ee0e52b587472b3389d9da154c7571"
+    },
+    "ngram_mmap/layer_1_embed.pt": {
+      "bytes": 404081024,
+      "sha256": "b01e83f2beb85b0217b0b45942e71474f3c5ed2f6afd9bac84e499f6de6313b4"
+    },
+    "ngram_mmap/layer_2_embed.pt": {
+      "bytes": 404932992,
+      "sha256": "ef3e84a7474a0e3aeb52ecb78f23bea3fa14fb733ed4b32a9ff62c711bf06d2d"
+    },
+    "ngram_mmap/layer_3_embed.pt": {
+      "bytes": 1617201536,
+      "sha256": "9416370805c72ec7722fae922e32bf67ae5d4aee57a5612b958bee3809cb7f46"
+    },
+    "ngram_mmap/layer_4_embed.pt": {
+      "bytes": 1618938240,
+      "sha256": "892c81aec4a3780e3e8dc358184fb52a842d006d138f480edadd3dd563bc76c3"
+    },
+    "ngram_mmap/layer_5_embed.pt": {
+      "bytes": 1620773248,
+      "sha256": "c67ece017810c97e519005f4b1611d7cf637ef38c48b31d2aa9bc0457bf36099"
+    },
+    "ngram_mmap/manifest.json": {
+      "bytes": 2772,
+      "sha256": "40a0b8f59136aeb9c08b1d25807b7b433797f7b376ecd8a2fc53f02fd879442b"
+    },
+    "README.md": {
+      "bytes": 9481,
+      "sha256": "9045a39e2455e2daded871a7011f83a63ac006dbf3393c9c64c41c90fc834160"
+    },
+    "tokenizer.json": {
+      "bytes": 17908634,
+      "sha256": "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44"
+    },
+    "tokenizer_config.json": {
+      "bytes": 2050,
+      "sha256": "18dd5786de33e6d93c4023fb678aed0a26f4430b5df5aeb17e7653dfcb5f9ff7"
+    },
+    "voltron_ngram.py": {
+      "bytes": 25342,
+      "sha256": "b6eb2a5677b78e3fc8c976a8f6b5991a3dfa1d69b0f09f12705170dc9bae158a"
+    }
+  }
+}
