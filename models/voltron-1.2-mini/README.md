@@ -80,3 +80,30 @@ python $B --model-dir $M --trust-local-code --xdna2 --max-projections 0 --scope 
 Supply the appropriate --flm-dir and --bridge-dll if backend defaults differ. Run each stage only after the prior one passes cache/lookup checks and the requested NPU arms record nonzero native dispatches. Report model and runtime revisions, XRT hardware receipts and actual memory use; do not publish private local paths. The full-roster run is still a development pilot. No automatic deployment gate is implied.
 
 Eight new local CPU contract tests passed (see [test receipt](NPU02_TEST_RECEIPT.md)); all four new Python source blobs were verified against the locally tested files. Live Voltron import, full-model INT8 correctness, AMD hardware dispatch, native LFM3 integration, and OpenAI serving remain pending. The adapter has not been validated against the real upstream implementation in this container; the pinned model's custom-code URL was unavailable, and no local model snapshot or XRT device was present. The prior benchmark's reported memory saving is independent evidence and not a measurement of this new FP32-scale implementation.
+
+
+## VOLTRON-NPU-03: local OpenAI-style teacher service (2026-12-08)
+
+`serve.py` is an experimental, serial, loopback-only HTTP endpoint with `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions`. It accepts text messages, greedy single completions (`temperature=0`, `top_p=1`, `stream=false`), and bounded prompt/completion lengths. It explicitly resets model memory between requests, accounts for prompt and completion tokens, and fails closed after a generation/cache/native-dispatch failure. No prompt logging, streaming, tools, sampling, concurrent rollouts, authentication, or remote binding is provided. Do not expose this service to a network.
+
+The XDNA2 mode requires a fresh full 32-root matrix receipt using all eligible decoder projections, at least 32 output tokens, the same chunk size, and matching source/model manifest and Python runtime fingerprint. Prior matrix receipts predate this fingerprint and must be replayed. The gate recomputes strict verifier counts from per-item responses and checks roster hashes, CPU full/chunked and uncached prefix parity (top-1 >= 99%, mean KL <= 0.001), a nonvacuous BF16 CPU baseline (>=16 solves), candidate loss of no more than two solves, candidate paired top-1 >= 90%, mean root KL <= 0.05, and a positive native dispatch delta. For INT8 it also requires successful native lookup probes in all six layers. These are provisional development thresholds for this narrow procedural roster; the receipt is local evidence, not signed hardware attestation. Source fingerprints do not bind the XRT driver, native DLL, xclbin or hardware serial. Record those separately and rerun qualification whenever the hardware/runtime changes. Long-context behavior and general task quality are unqualified; the service enforces a context cap, not a long-context correctness guarantee.
+
+From repo root (PowerShell; substitute actual local model path and backend settings):
+```powershell
+$M = "D:/models/voltron-1.2-mini"
+$R = "models/voltron-1.2-mini"
+python -m unittest discover -s $R -p "test_*.py" -v
+# Run the earlier one-projection smoke first, then produce a fresh qualification receipt.
+python "$R/matrix_bench.py" --model-dir $M --trust-local-code --xdna2 --max-projections 0 --scope layers --roots 32 --tokens 32 --chunk 32 --out receipts/voltron-npu03-qualification.json
+# Explicit CPU reference service (separate terminal; real model still needs validation).
+python "$R/serve.py" --model-dir $M --trust-local-code --backend cpu --memory bf16 --port 18341
+# Alternative: stop the CPU service, then launch the XDNA2 service if qualification passes.
+python "$R/serve.py" --model-dir $M --trust-local-code --backend xdna2 --memory int8 --receipt receipts/voltron-npu03-qualification.json --port 18341 --chunk 32 --max-tokens 32
+# Client test in another terminal.
+Invoke-RestMethod http://127.0.0.1:18341/health
+$body = @{model="voltron-1.2-mini"; messages=@(@{role="user";content="Return only the integer 7 times 8."}); temperature=0; max_tokens=16; stream=$false} | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://127.0.0.1:18341/v1/chat/completions -Method Post -ContentType application/json -Body $body
+```
+For the DataGoblin ensemble client, use the full URL `http://127.0.0.1:18341/v1/chat/completions` and model ID `voltron-1.2-mini`. Its greedy arm can be tested with a matching completion budget. The temperature-0.7 resample arm and any requests above the qualified output budget are unsupported and must remain excluded from this endpoint's evaluation until sampling and broader validation are implemented. No changes to DataGoblin or its training pipeline are made by this PR.
+
+Seven new service tests and all eight prior extension tests passed locally (15 total in that directory). The HTTP contract was tested on a real loopback socket with a synthetic model. See [NPU03 test receipt](NPU03_TEST_RECEIPT.md). Full Voltron serving, hardware qualification, native LFM3 integration and teacher throughput are still pending.
