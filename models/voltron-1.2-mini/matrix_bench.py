@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 import random
@@ -16,6 +17,13 @@ os.environ['CUDA_VISIBLE_DEVICES'] = ''
 import torch
 
 HERE = Path(__file__).resolve().parent
+
+
+def runtime_fingerprint():
+    paths = {name: HERE/name for name in ("runner.py", "memory_int8.py", "matrix_bench.py", "snapshot.json")}
+    paths["xdna2_backend.py"] = HERE.parents[1]/"shared"/"xdna2-deli-engine"/"npu_deli"/"xdna2_backend.py"
+    return {"files": {k: hashlib.sha256(p.read_bytes()).hexdigest() for k,p in paths.items()},
+            "torch": str(torch.__version__), "transformers": importlib.metadata.version("transformers")}
 
 
 def roster(n):
@@ -159,6 +167,7 @@ def main():
         tmp.replace(a.out)
     backend = None
     try:
+        report['runtime_fingerprint'] = runtime_fingerprint()
         report['verified_files'] = verify_snapshot(a.model_dir, HERE/'snapshot.json'); save()
         t = time.perf_counter(); tokenizer, model, reset = load_model(a.model_dir)
         report['load_seconds'] = time.perf_counter()-t
