@@ -1,0 +1,59 @@
+# Voltron 1.2 Mini: experimental XDNA2 projection runner
+
+Status: development / hardware validation pending. This directory is additive; no changes to the existing runners or installed FastFlowLM catalog.
+
+## Model and architecture
+
+Use a local snapshot of [Akahsizrr/voltron-1.2-mini](https://huggingface.co/Akahsizrr/voltron-1.2-mini) at revision `431f1a60399517f28948114cc4e4655f73cda537`. The 22-file SHA-256 manifest is copied byte-for-byte from [VOLTRON-NATIVE-01](https://github.com/MoralityLabAI/LoopedTransformers/tree/f041c262724f68f00c3e27db8b622ddf2bf223a3/experiments/voltron_engram_native). Review the model's local custom code and applicable license before executing it. No weights, model code or vendor binaries are redistributed here.
+
+The model has a 24-layer LFM3 backbone with hidden width 2048, gated short convolution, sliding and global attention, and six learned n-gram memory injections at layers 2, 6, 10, 14, 18 and 22. This first implementation uses the original CPU BF16 model and Engram lookup, with eligible linear projections redirected to the shared XDNA2 RTM2 Q4_K backend. Original parameters stay resident for reference comparisons and tied-weight safety. Convolution, attention, norms and memory remain host operations. Small or unsupported matrix shapes remain explicitly on CPU. This is a hybrid research runner, not an all-NPU LFM3 engine.
+
+The upstream [FastFlowLM LFM3 benchmarks](https://fastflowlm.com/docs/benchmarks/lfm3_results/) establish native support for the base architecture. They are not Voltron benchmarks. A later optimized port should adapt FastFlowLM's LFM3 engine and preserve all six Engram injection points. A backbone-only GGUF or Q4NX conversion cannot be called the full Voltron 1.2 model.
+
+## Local quickstart (Windows, from repository root)
+
+Requirements: Python 3.11+, CPU-compatible PyTorch, numpy, safetensors, accelerate and transformers. Start with the prior native model's transformers 5.24.1 environment. The XDNA2 path needs the existing shared native DLL, AMD XRT/driver and RTM2 xclbin; see the shared engine setup. Use the existing local model snapshot; this runner never downloads anything.
+
+```powershell
+$R = "models/voltron-1.2-mini/runner.py"
+$M = "D:/models/voltron-1.2-mini" # replace with your existing snapshot path
+$env:CUDA_VISIBLE_DEVICES = ""
+# Test and check every snapshot file before trusting local custom code.
+python models/voltron-1.2-mini/test_runner.py
+python $R verify --model-dir $M
+
+# CPU reference, then first projection on XDNA2.
+python $R cpu --model-dir $M --trust-local-code --tokens 8 --chunk 32 --out receipts/voltron-cpu.json
+python $R parity --model-dir $M --trust-local-code --tokens 8 --chunk 32 --max-projections 1 --flm-dir "$env:NPU_DELI_FLM_DIR" --out receipts/voltron-one-projection.json
+
+# All eligible decoder linear projections, then optional output head.
+python $R parity --model-dir $M --trust-local-code --tokens 16 --scope layers --flm-dir "$env:NPU_DELI_FLM_DIR" --out receipts/voltron-layers.json
+python $R parity --model-dir $M --trust-local-code --tokens 16 --scope all --flm-dir "$env:NPU_DELI_FLM_DIR" --out receipts/voltron-all.json
+```
+
+Set the actual FLM directory or use the existing backend defaults; supply `--bridge-dll` if needed. The optional `--pmode turbo` changes power mode; the default leaves it unchanged. Run serially with enough free system RAM, and preserve active GPU workloads. BF16 reference weights plus packed Q4_K weights and the memory tables coexist during this pilot. No live host RAM or discrete-GPU usage measurement has yet been made.
+
+The `parity` mode pairs NPU and CPU logits under identical teacher-forced continuations and separately runs free greedy decoding. It also compares one-shot and chunked CPU prefill, explicitly passes `past_key_values` to avoid the previously observed cache keyword issue, resets Engram caches between runs, reports installed/skipped projections, and requires a positive native matrix-dispatch delta. It records model-load, packing, prefill and decode timing. Short B=1 prompts only for the first hardware run; no concurrency support. A failed dispatch raises rather than silently falling back.
+
+## Test receipt
+
+- Local CPU PyTorch 2.10.0+cpu: **5/5 contract tests passed**.
+- Runner Git blob: `769492ff352932fbe621fddfe9063311e39964f9`.
+- Test Git blob: `75f1356519933f32c6e50c0feecdf8e0d0864abc`.
+- Snapshot manifest Git blob: `44c2b02f813869aece98a2b09bf0e9bd22a4db61`.
+- Runner and test blobs were fetched back and matched the locally executed files.
+- Tests cover projection chunking and BF16 bias/shape behavior, restoration of original forward methods, unsupported shapes, dispatch error propagation, cache-trace alignment and snapshot integrity rejection.
+- These tests use synthetic CPU tensors and a fake RTM2 backend. They do not verify Q4_K numerics, real Voltron import, actual AMD driver behavior, or throughput. The environment lacked transformers, the Voltron weights and AMD NPU hardware. No repository-wide CI result is claimed.
+
+## Native advancement protocol
+
+1. Record XRT and driver version, NPU availability, free system RAM, process GPU memory before/after, and the pinned snapshot verification. Keep existing pretraining and all installed runners untouched.
+2. Run the BF16 CPU reference, then one projection with the same prompt and forced continuation. Compare per-projection BF16/Q4_K results, validate bias and pad slicing, and retain every failure receipt. Require finite logits and actual XRT matrix dispatches. Compare chunked and full prefill and independently recomputed prefixes.
+3. Scale to all eligible layers, then the optional output head. Run at least 32 varied short prompts and report paired top-1 agreement, KL, cosine, actual greedy divergence, task accuracy, host RAM, time and real NPU dispatches. Treat quantization differences as measurements, not exact-parity guarantees.
+4. Port the previously tested per-row INT8 Engram memory path (approximately 2.98 GB saving in the separate CUDA experiment). Compare memory-enabled, disabled, permuted and quantized arms; verify identical hash addresses and incremental history. Preserve the six gates.
+5. Optimize with the native FastFlowLM LFM3 family: inspect its exact version and conversion format, implement a host lookup / NPU injection boundary and validate all convolution and attention state transitions. No unverified modification of installed DLLs or model registry. Add OpenAI-compatible serving and batched rollouts only after single-stream correctness.
+6. Record sustained tokens/s, prefill, p50/p95 latency, CPU usage, RSS, NPU dispatches, task accuracy and discrete GPU residency; compare against CPU and the RTX 5080. Published LFM3 results are contextual baselines only.
+
+Keep receipts and code on the research branch. Keep local weights, paths containing personal information and secrets out of Git. Export verified data to DataGoblin only after the generation and verifier pipeline is independently checked.
+
+Powered by [FastFlowLM](https://github.com/ROCm/FastFlowLM).
