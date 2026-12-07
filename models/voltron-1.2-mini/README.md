@@ -57,3 +57,26 @@ The `parity` mode pairs NPU and CPU logits under identical teacher-forced contin
 Keep receipts and code on the research branch. Keep local weights, paths containing personal information and secrets out of Git. Export verified data to DataGoblin only after the generation and verifier pipeline is independently checked.
 
 Powered by [FastFlowLM](https://github.com/ROCm/FastFlowLM).
+
+
+## VOLTRON-NPU-02: checked INT8 host memory and paired replay (2026-12-08)
+
+The experimental `memory_int8.py` replaces the lookup table alone, preserving the original embedding forward, address calculation, boundary handling, and history update. Each replacement runs five native probes (short inputs, EOS/pad boundaries, batched lookup, cached continuation) and requires exact lookup-index and history agreement, finite outputs, and relative lookup RMSE <= 0.02. The replacement retains no original BF16 table or bound methods. It reports whether the original parameter was released. It uses INT8 rows and FP32 per-row scales, with conversion chunked to 4096 rows. For BF16 table row width d, raw storage changes from 2*d bytes to d+4 bytes per row; actual RAM savings depend on allocator and mmap behavior. This is a CPU inference-only compatibility shim. Its zero-element weight buffer supports upstream dtype/device queries, but direct weight indexing is intentionally unsupported. The real pinned model must pass the probes before this path can be accepted. On multi-layer conversion failure, discard the process; previously converted layers are not rolled back.
+
+The new `matrix_bench.py` runs all four development arms with the same frozen procedural prompts (up to 32), using a single packed projection bridge for the two XDNA2 arms. It compares forced continuations against CPU BF16 and separately evaluates free greedy output. CPU reference cache validation independently recomputes uncached prefixes on the first root. Receipts include strict integer verification, capped generations, paired KL/top-1, complete token sequences, timing, process RSS and CPU time snapshots, conversion bytes, and native dispatch deltas per NPU arm. The process-level NVIDIA query is best effort; an empty process list under WDDM is not evidence of zero VRAM. Timings include Python instrumentation; arm order and warm-cache effects are not controlled. Only the small procedural roster is covered. Run additional task and long-context parity before enabling serving.
+
+From the repository root:
+```powershell
+$M = "D:/models/voltron-1.2-mini"
+$B = "models/voltron-1.2-mini/matrix_bench.py"
+python -m unittest discover -s models/voltron-1.2-mini -p "test_*.py" -v
+# CPU BF16 vs CPU INT8 smoke
+python $B --model-dir $M --trust-local-code --roots 4 --tokens 8 --out receipts/voltron-npu02-cpu.json
+# Four-arm smoke with one actual NPU projection
+python $B --model-dir $M --trust-local-code --xdna2 --max-projections 1 --roots 4 --tokens 8 --out receipts/voltron-npu02-one.json
+# All eligible decoder projections, then full 32-root development roster
+python $B --model-dir $M --trust-local-code --xdna2 --max-projections 0 --scope layers --roots 32 --tokens 32 --out receipts/voltron-npu02-full.json
+```
+Supply the appropriate --flm-dir and --bridge-dll if backend defaults differ. Run each stage only after the prior one passes cache/lookup checks and the requested NPU arms record nonzero native dispatches. Report model and runtime revisions, XRT hardware receipts and actual memory use; do not publish private local paths. The full-roster run is still a development pilot. No automatic deployment gate is implied.
+
+Eight new local CPU contract tests passed (see [test receipt](NPU02_TEST_RECEIPT.md)); all four new Python source blobs were verified against the locally tested files. Live Voltron import, full-model INT8 correctness, AMD hardware dispatch, native LFM3 integration, and OpenAI serving remain pending. The adapter has not been validated against the real upstream implementation in this container; the pinned model's custom-code URL was unavailable, and no local model snapshot or XRT device was present. The prior benchmark's reported memory saving is independent evidence and not a measurement of this new FP32-scale implementation.
