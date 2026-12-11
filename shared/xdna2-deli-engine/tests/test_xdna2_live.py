@@ -63,6 +63,10 @@ def main() -> None:
         ("Nanbeige gate(SiLU)",  256, 3072, 10752, 2),
         ("Nanbeige up_proj",     256, 3072, 10752, 0),
         ("Nanbeige down_proj",   256, 10752, 3072, 0),
+        ("Basil attn_qkv",       256, 2048, 6144, 0),
+        ("Basil attn_out",       256, 2048, 2048, 0),
+        ("Basil mlp.0",          256, 2048, 8192, 0),
+        ("Basil mlp.2",          256, 8192, 2048, 0),
     ]
 
     all_ok = True

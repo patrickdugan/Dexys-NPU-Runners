@@ -14,7 +14,7 @@ import struct
 import time
 from collections import deque
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import requests
@@ -50,6 +50,58 @@ MODEL_SPECS = {
             "special_tokens_map.json",
             "added_tokens.json",
             "tokenizer.model",
+        ],
+    },
+    "nanbeige4.2": {
+        "repo_id": "Nanbeige/Nanbeige4.2-3B",
+        "dir_name": "nanbeige-4.2-3b-npu",
+        "arch": "nanbeige",
+        "meta_files": [
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "tokenizer.model",
+        ],
+    },
+    "nanbeige4.3": {
+        "repo_id": "Nanbeige/Nanbeige4.3-3B",
+        "dir_name": "nanbeige-4.3-3b-npu",
+        "arch": "nanbeige",
+        "meta_files": [
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "tokenizer.model",
+        ],
+    },
+    "basil": {
+        "repo_id": "Rhine-AI/basil-1b",
+        "dir_name": "basil-1b-npu",
+        "arch": "basil",
+        "meta_files": [
+            "config.json",
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/special_tokens_map.json",
+            "tokenizer/chat_template.jinja",
+        ],
+    },
+    "basil-tsd": {
+        "repo_id": "Rhine-AI/basil-1b-tsd",
+        "dir_name": "basil-1b-tsd-npu",
+        "arch": "basil",
+        "meta_files": [
+            "config.json",
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+            "tokenizer/special_tokens_map.json",
+            "tokenizer/chat_template.jinja",
         ],
     },
 }
@@ -97,8 +149,15 @@ def _http_get_chunk(url: str, byte_range: Tuple[int, int] | None = None, headers
     for attempt in range(retries):
         try:
             r = requests.get(url, headers=headers, timeout=60)
+            if r.status_code == 404:
+                r.raise_for_status()
             r.raise_for_status()
             return r.content
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                raise
+            last_err = e
+            time.sleep(min(1.0 * (attempt + 1), 6.0))
         except Exception as e:
             last_err = e
             time.sleep(min(1.0 * (attempt + 1), 6.0))
@@ -174,6 +233,39 @@ def _canonical_dory_name(name: str) -> str:
     return name
 
 
+def _canonical_basil_name(name: str) -> str:
+    if name == "backbone.tok_embeddings.embedding":
+        return "model.embed_tokens.weight"
+    if name == "backbone.output.weight":
+        return "lm_head.weight"
+    return name
+
+
+def _canonical_name(name: str, arch: str) -> str:
+    if arch == "dory":
+        return _canonical_dory_name(name)
+    if arch == "basil":
+        return _canonical_basil_name(name)
+    return name
+
+
+def _is_basil_scalar_matrix(canon: str, shape: List[int]) -> bool:
+    """Keep compact conditioning projections (adaLN_modulation, sigma_map, loop_map) exact in scalars.pt."""
+    if len(shape) != 2:
+        return True
+    N, K = shape
+    if "adaLN_modulation" in canon or "sigma_map" in canon or "loop_map" in canon:
+        return True
+    return not (N % 128 == 0 and K % 512 == 0)
+
+
+def _read_local_safetensors_header(path: Path) -> Tuple[int, dict]:
+    with open(path, "rb") as f:
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+    return 8 + hdr_len, hdr
+
+
 def _submit_tensor_chunks(
     pool: concurrent.futures.ThreadPoolExecutor,
     url: str,
@@ -202,7 +294,12 @@ def _gather_chunks(futs: List[concurrent.futures.Future], expected_bytes: int) -
     return bytes(out)
 
 
-def convert_model(model_key: str, out_dir: Path | None = None, force: bool = False) -> Path:
+def convert_model(
+    model_key: str,
+    out_dir: Path | None = None,
+    force: bool = False,
+    local_dir: Path | None = None,
+) -> Path:
     spec = MODEL_SPECS[model_key]
     repo_id = spec["repo_id"]
     arch = spec["arch"]
@@ -214,46 +311,74 @@ def convert_model(model_key: str, out_dir: Path | None = None, force: bool = Fal
         print(f"[{model_key}] Already converted at {out_dir} (use --force to reconvert)", flush=True)
         return out_dir
 
-    hf_token = _load_optional_hf_token()
-    session = _make_session(hf_token)
+    local_root = Path(local_dir).expanduser().resolve() if local_dir is not None else None
+    hf_token = None if local_root is not None else _load_optional_hf_token()
+    session = None if local_root is not None else _make_session(hf_token)
     auth_hdr = {"Authorization": f"Bearer {hf_token}"} if hf_token else None
     base_url = f"https://huggingface.co/{repo_id}/resolve/main"
 
-    print(f"[{model_key}] Downloading metadata & tokenizer files from {repo_id} (auth={'yes' if hf_token else 'anon'})...", flush=True)
-    for fn in spec["meta_files"]:
-        dst = out_dir / fn
-        if dst.exists() and dst.stat().st_size > 0 and not force:
-            continue
-        try:
-            data = _http_get_chunk(f"{base_url}/{fn}", headers_extra=auth_hdr)
+    if local_root is not None:
+        print(f"[{model_key}] Copying metadata & tokenizer files from local {local_root}...", flush=True)
+        for fn in spec["meta_files"]:
+            src = local_root / fn
+            dst = out_dir / fn
+            if not src.exists():
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists() and dst.stat().st_size > 0 and not force:
+                continue
+            data = src.read_bytes()
             dst.write_bytes(data)
-            print(f"  saved {fn} ({len(data)/1024:.1f} KB)", flush=True)
-        except Exception as e:
-            print(f"  optional {fn} skipped: {e}", flush=True)
+            print(f"  copied {fn} ({len(data)/1024:.1f} KB)", flush=True)
+        idx_file = local_root / "model.safetensors.index.json"
+        if idx_file.exists():
+            idx_json = json.loads(idx_file.read_text(encoding="utf-8"))
+            shard_files = sorted(set(idx_json["weight_map"].values()))
+        else:
+            shard_files = ["model.safetensors"]
+    else:
+        print(f"[{model_key}] Downloading metadata & tokenizer files from {repo_id} (auth={'yes' if hf_token else 'anon'})...", flush=True)
+        for fn in spec["meta_files"]:
+            dst = out_dir / fn
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists() and dst.stat().st_size > 0 and not force:
+                continue
+            try:
+                data = _http_get_chunk(f"{base_url}/{fn}", headers_extra=auth_hdr)
+                dst.write_bytes(data)
+                print(f"  saved {fn} ({len(data)/1024:.1f} KB)", flush=True)
+            except Exception as e:
+                print(f"  optional {fn} skipped: {e}", flush=True)
 
-    try:
-        idx_raw = _http_get_chunk(f"{base_url}/model.safetensors.index.json", headers_extra=auth_hdr)
-        idx_json = json.loads(idx_raw.decode("utf-8"))
-        shard_files = sorted(set(idx_json["weight_map"].values()))
-    except Exception:
-        shard_files = ["model.safetensors"]
+        try:
+            idx_raw = _http_get_chunk(f"{base_url}/model.safetensors.index.json", headers_extra=auth_hdr)
+            idx_json = json.loads(idx_raw.decode("utf-8"))
+            shard_files = sorted(set(idx_json["weight_map"].values()))
+        except Exception:
+            shard_files = ["model.safetensors"]
 
-    print(f"[{model_key}] Resolving CDN URLs & headers for {len(shard_files)} shard(s)...", flush=True)
-    tensor_entries: List[Tuple[str, str, str, int, int, int, List[int], str]] = []
+    print(f"[{model_key}] Resolving headers for {len(shard_files)} shard(s)...", flush=True)
+    tensor_entries: List[Tuple[str, str, str, str, int, int, int, List[int], str]] = []
     for sf in shard_files:
-        cdn_url = _resolve_cdn_url(session, f"{base_url}/{sf}")
-        data_base, hdr = _fetch_safetensors_header(cdn_url)
+        if local_root is not None:
+            src_path = str(local_root / sf)
+            data_base, hdr = _read_local_safetensors_header(local_root / sf)
+        else:
+            assert session is not None
+            src_path = _resolve_cdn_url(session, f"{base_url}/{sf}")
+            data_base, hdr = _fetch_safetensors_header(src_path)
         for raw_name, meta in hdr.items():
             if raw_name == "__metadata__":
                 continue
             start, end = meta["data_offsets"]
-            canon = _canonical_dory_name(raw_name) if arch == "dory" else raw_name
+            canon = _canonical_name(raw_name, arch)
             tensor_entries.append(
-                (canon, raw_name, cdn_url, data_base + start, data_base + end - 1, end - start, meta["shape"], meta["dtype"])
+                (canon, raw_name, sf, src_path, data_base + start, data_base + end - 1, end - start, meta["shape"], meta["dtype"])
             )
 
-    tensor_entries.sort(key=lambda x: (x[2], x[3]))
-    print(f"[{model_key}] Pipelined 16-worker Range streaming of {len(tensor_entries)} tensors...", flush=True)
+    tensor_entries.sort(key=lambda x: (x[2], x[4]))
+    mode_desc = "Local disk streaming" if local_root is not None else "Pipelined 16-worker Range streaming"
+    print(f"[{model_key}] {mode_desc} of {len(tensor_entries)} tensors...", flush=True)
 
     weights_bin_path = out_dir / "weights_q4_1.bin"
     embed_q_path = out_dir / "embed_q8_0.bin"
@@ -269,82 +394,104 @@ def convert_model(model_key: str, out_dir: Path | None = None, force: bool = Fal
     total_streamed_bytes = 0
     rel_l2_list: List[float] = []
 
-    # Bounded prefetch queue (max ~256 MB or 12 tensors in flight so RAM stays <1 GB and all 16 sockets stay busy!)
-    max_inflight_bytes = 256 * 1024 * 1024
-    max_inflight_count = 12
+    def _process_tensor(idx: int, canon: str, raw: bytes, shape: List[int], dtype_str: str, f_bin) -> None:
+        nonlocal bin_offset, total_streamed_bytes, embed_meta
+        total_streamed_bytes += len(raw)
+        t = _decode_tensor(raw, shape, dtype_str)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool, open(weights_bin_path, "wb") as f_bin:
-        queue: deque = deque()
-        inflight_bytes = 0
-        next_submit = 0
-
-        def _refill() -> None:
-            nonlocal next_submit, inflight_bytes
-            while next_submit < len(tensor_entries) and len(queue) < max_inflight_count:
-                entry = tensor_entries[next_submit]
-                nb = entry[5]
-                if len(queue) > 0 and inflight_bytes + nb > max_inflight_bytes:
-                    break
-                futs = _submit_tensor_chunks(pool, entry[2], entry[3], entry[4], chunk_bytes=8 * 1024 * 1024)
-                queue.append((next_submit + 1, entry, futs))
-                inflight_bytes += nb
-                next_submit += 1
-
-        _refill()
-        while queue:
-            idx, (canon, raw_name, url, b0, b1, nbytes, shape, dtype_str), futs = queue.popleft()
-            raw = _gather_chunks(futs, nbytes)
-            inflight_bytes -= nbytes
-            _refill()
-
-            total_streamed_bytes += len(raw)
-            t = _decode_tensor(raw, shape, dtype_str)
-
-            if canon == "model.embed_tokens.weight":
-                q_arr, s_arr, rel = _pack_embed_q8_0(t, group_size=32)
-                embed_q_path.write_bytes(q_arr.tobytes())
-                embed_s_path.write_bytes(s_arr.tobytes())
-                embed_meta = {
-                    "shape": shape,
-                    "group_size": 32,
-                    "q_bytes": q_arr.nbytes,
-                    "s_bytes": s_arr.nbytes,
-                    "rel_l2": round(rel, 6),
-                }
+        if canon == "model.embed_tokens.weight":
+            q_arr, s_arr, rel = _pack_embed_q8_0(t, group_size=32)
+            embed_q_path.write_bytes(q_arr.tobytes())
+            embed_s_path.write_bytes(s_arr.tobytes())
+            embed_meta = {
+                "shape": shape,
+                "group_size": 32,
+                "q_bytes": q_arr.nbytes,
+                "s_bytes": s_arr.nbytes,
+                "rel_l2": round(rel, 6),
+            }
+            elapsed = time.perf_counter() - t_start
+            mb_s = (total_streamed_bytes / 1e6) / max(elapsed, 1e-6)
+            print(
+                f"  [{idx:3d}/{len(tensor_entries)}] {canon} {shape} -> Q8_0 ({(q_arr.nbytes+s_arr.nbytes)/1e6:.1f} MB, rel_l2={rel:.5f}) "
+                f"[{total_streamed_bytes/1e9:.2f} GB @ {mb_s:.1f} MB/s]",
+                flush=True,
+            )
+        elif t.ndim == 2 and not (arch == "basil" and _is_basil_scalar_matrix(canon, shape)):
+            N, K = shape
+            assert N % 128 == 0 and K % 512 == 0, f"Unexpected 2D shape {shape} for {canon}"
+            blocks, rel = pack_q4_1_nx(t)
+            reordered = reorder_q4_1_for_dequant(blocks, vertical_blocks=2, interleave_bytes=0)
+            f_bin.write(reordered.tobytes())
+            q4_meta[canon] = {
+                "shape": [N, K],
+                "offset": bin_offset,
+                "nbytes": int(reordered.nbytes),
+                "rel_l2": round(rel, 6),
+            }
+            bin_offset += int(reordered.nbytes)
+            rel_l2_list.append(rel)
+            if idx % 20 == 0 or canon == "lm_head.weight" or idx == len(tensor_entries):
+                f_bin.flush()
                 elapsed = time.perf_counter() - t_start
                 mb_s = (total_streamed_bytes / 1e6) / max(elapsed, 1e-6)
                 print(
-                    f"  [{idx:3d}/{len(tensor_entries)}] {canon} {shape} -> Q8_0 ({(q_arr.nbytes+s_arr.nbytes)/1e6:.1f} MB, rel_l2={rel:.5f}) "
+                    f"  [{idx:3d}/{len(tensor_entries)}] {canon} {shape} -> Q4_1 ({reordered.nbytes/1e6:.1f} MB, rel_l2={rel:.4f}) "
                     f"[{total_streamed_bytes/1e9:.2f} GB @ {mb_s:.1f} MB/s]",
                     flush=True,
                 )
-            elif t.ndim == 2:
-                N, K = shape
-                assert N % 128 == 0 and K % 512 == 0, f"Unexpected 2D shape {shape} for {canon}"
-                blocks, rel = pack_q4_1_nx(t)
-                reordered = reorder_q4_1_for_dequant(blocks, vertical_blocks=2, interleave_bytes=0)
-                f_bin.write(reordered.tobytes())
-                q4_meta[canon] = {
-                    "shape": [N, K],
-                    "offset": bin_offset,
-                    "nbytes": int(reordered.nbytes),
-                    "rel_l2": round(rel, 6),
-                }
-                bin_offset += int(reordered.nbytes)
-                rel_l2_list.append(rel)
-                if idx % 20 == 0 or canon == "lm_head.weight" or idx == len(tensor_entries):
-                    f_bin.flush()
-                    elapsed = time.perf_counter() - t_start
-                    mb_s = (total_streamed_bytes / 1e6) / max(elapsed, 1e-6)
-                    print(
-                        f"  [{idx:3d}/{len(tensor_entries)}] {canon} {shape} -> Q4_1 ({reordered.nbytes/1e6:.1f} MB, rel_l2={rel:.4f}) "
-                        f"[{total_streamed_bytes/1e9:.2f} GB @ {mb_s:.1f} MB/s]",
-                        flush=True,
-                    )
+        else:
+            # Keep 2D conditioning matrices (e.g., Basil adaLN_modulation) in exact BF16 to save disk; 1D scalars in FP32.
+            if t.ndim >= 2 and dtype_str == "BF16":
+                scalars[canon] = t.to(torch.bfloat16).contiguous()
             else:
                 scalars[canon] = t.to(torch.float32).contiguous()
 
-            del raw, t
+    if local_root is not None:
+        open_shards: Dict[str, Any] = {}
+        try:
+            with open(weights_bin_path, "wb") as f_bin:
+                for idx, (canon, raw_name, _sf, src_path, b0, b1, nbytes, shape, dtype_str) in enumerate(tensor_entries, 1):
+                    fh = open_shards.get(src_path)
+                    if fh is None:
+                        fh = open(src_path, "rb")
+                        open_shards[src_path] = fh
+                    fh.seek(b0)
+                    raw = fh.read(nbytes)
+                    _process_tensor(idx, canon, raw, shape, dtype_str, f_bin)
+        finally:
+            for fh in open_shards.values():
+                fh.close()
+    else:
+        # Bounded prefetch queue (max ~256 MB or 12 tensors in flight so RAM stays <1 GB and all 16 sockets stay busy!)
+        max_inflight_bytes = 256 * 1024 * 1024
+        max_inflight_count = 12
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool, open(weights_bin_path, "wb") as f_bin:
+            queue: deque = deque()
+            inflight_bytes = 0
+            next_submit = 0
+
+            def _refill() -> None:
+                nonlocal next_submit, inflight_bytes
+                while next_submit < len(tensor_entries) and len(queue) < max_inflight_count:
+                    entry = tensor_entries[next_submit]
+                    nb = entry[6]
+                    if len(queue) > 0 and inflight_bytes + nb > max_inflight_bytes:
+                        break
+                    futs = _submit_tensor_chunks(pool, entry[3], entry[4], entry[5], chunk_bytes=8 * 1024 * 1024)
+                    queue.append((next_submit + 1, entry, futs))
+                    inflight_bytes += nb
+                    next_submit += 1
+
+            _refill()
+            while queue:
+                idx, (canon, raw_name, _sf, url, b0, b1, nbytes, shape, dtype_str), futs = queue.popleft()
+                raw = _gather_chunks(futs, nbytes)
+                inflight_bytes -= nbytes
+                _refill()
+                _process_tensor(idx, canon, raw, shape, dtype_str, f_bin)
+                del raw
 
     torch.save(scalars, scalars_path)
 
@@ -386,11 +533,17 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("model", choices=list(MODEL_SPECS.keys()) + ["all"])
     ap.add_argument("--out-dir", type=Path, default=None)
+    ap.add_argument("--local-dir", type=Path, default=None, help="Convert offline from a local HF checkpoint folder")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
-    targets = list(MODEL_SPECS.keys()) if args.model == "all" else [args.model]
+    targets = ["dory", "nanbeige", "basil"] if args.model == "all" else [args.model]
     for k in targets:
-        convert_model(k, out_dir=args.out_dir if len(targets) == 1 else None, force=args.force)
+        convert_model(
+            k,
+            out_dir=args.out_dir if len(targets) == 1 else None,
+            force=args.force,
+            local_dir=args.local_dir if len(targets) == 1 else None,
+        )
 
 
 if __name__ == "__main__":

@@ -46,8 +46,9 @@ def format_prompt(tok, prompt: str, raw: bool) -> List[int]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Batched Parallel Rollouts (B=1..512) on AMD XDNA2 NPU")
-    ap.add_argument("--model", choices=["dory", "nanbeige"], required=True)
-    ap.add_argument("--model-dir", type=Path, required=True)
+    ap.add_argument("--model", choices=["dory", "nanbeige", "nanbeige4.2", "nanbeige4.3"], required=True)
+    ap.add_argument("--model-dir", type=Path, required=True, help="NPU checkpoint folder (or .gguf file for Nanbeige)")
+    ap.add_argument("--tokenizer-dir", type=Path, default=None, help="Optional tokenizer folder when passing a .gguf file")
     ap.add_argument("--prompt", default="", help="Single prompt replicated --batch times (prefix-shared)")
     ap.add_argument("--prompts-file", type=Path, default=None, help="File with one prompt per line (or JSONL with 'prompt' key)")
     ap.add_argument("--batch", type=int, default=128, help="Parallel streams when using --prompt (default: 128)")
@@ -63,7 +64,9 @@ def main() -> None:
     args = ap.parse_args()
 
     configure_low_cpu_host(1)
-    tok = AutoTokenizer.from_pretrained(str(args.model_dir))
+    from npu_deli.converter import MODEL_SPECS
+    tok_src = args.tokenizer_dir or (args.model_dir if args.model_dir.is_dir() else MODEL_SPECS[args.model]["repo_id"])
+    tok = AutoTokenizer.from_pretrained(str(tok_src))
     backend = Xdna2DeliBackend(lm_head_xclbin=None, pmode=args.pmode)
     cls = DoryNPURunner if args.model == "dory" else NanbeigeNPURunner
     runner = cls(args.model_dir, backend=backend, fast_mode=True)

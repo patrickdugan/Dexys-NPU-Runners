@@ -313,6 +313,73 @@ class DeliWeightStore:
         tv = torch.topk(logits, k=top_k, dim=-1)
         return tv.values.float(), tv.indices.to(torch.int32)
 
+    def lm_head_top1_entropy(
+        self,
+        x: torch.Tensor,
+        use_npu: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Chunked streaming lm_head -> (argmax_id [...,], top1_prob [...,], shannon_entropy [...,]).
+
+        Computes exact online softmax + Shannon entropy directly across NPU lm_head chunks
+        without materializing the full [M, V] FP32 logits matrix (ideal for block-diffusion
+        samplers like Basil-1B).
+        """
+        orig_shape = x.shape
+        K = orig_shape[-1]
+        x2d = x.reshape(-1, K)
+        M = x2d.shape[0]
+        N, K_w = self.manifest["q4_matrices"]["lm_head.weight"]["shape"]
+        assert K == K_w
+
+        m_glob = torch.full((M,), float("-inf"), dtype=torch.float32)
+        l_glob = torch.zeros((M,), dtype=torch.float32)
+        d_glob = torch.zeros((M,), dtype=torch.float32)  # sum((x - m_glob) * exp(x - m_glob))
+        idx_glob = torch.zeros((M,), dtype=torch.long)
+
+        def _accumulate_chunk(y_f32: torch.Tensor, r0: int) -> None:
+            nonlocal m_glob, l_glob, d_glob, idx_glob
+            mc, ic = y_f32.max(dim=-1)
+            ic = ic + r0
+            shifted = y_f32 - mc.unsqueeze(-1)
+            ec = torch.exp(shifted)
+            lc = ec.sum(dim=-1)
+            dc = (ec * shifted).sum(dim=-1)
+
+            m_new = torch.maximum(m_glob, mc)
+            better = mc > m_glob
+            tied = (mc == m_glob) & (ic < idx_glob)
+            idx_glob = torch.where(better | tied, ic, idx_glob)
+
+            w_old = torch.where(l_glob > 0, torch.exp(m_glob - m_new), torch.zeros_like(m_new))
+            w_cur = torch.exp(mc - m_new)
+            d_old = torch.where(l_glob > 0, w_old * (d_glob + (m_glob - m_new) * l_glob), torch.zeros_like(m_new))
+            d_cur = w_cur * (dc + (mc - m_new) * lc)
+            l_glob = l_glob * w_old + lc * w_cur
+            d_glob = d_old + d_cur
+            m_glob = m_new
+
+        if use_npu and self.backend is not None:
+            projs = [(bo, nr_pad, 0) for _, _, nr_pad, bo in self._lm_head_chunks]
+            if self._use_rtm2:
+                chunks = self.backend.linear_multi_rtm2(x2d, projs, K)
+            else:
+                chunks = self.backend.linear_multi_fast(x2d, projs, K)
+            for (r0, nr, _, _), y_chunk in zip(self._lm_head_chunks, chunks):
+                _accumulate_chunk(y_chunk[:, :nr].float(), r0)
+        else:
+            chunk = 8192
+            xf = x2d.to(torch.bfloat16).float()
+            for r0 in range(0, N, chunk):
+                nr = min(chunk, N - r0)
+                w = self.dequant_matrix_cpu("lm_head.weight", r0, nr).to(torch.bfloat16).float()
+                _accumulate_chunk(xf @ w.T, r0)
+
+        l_safe = l_glob.clamp_min(1e-12)
+        score = 1.0 / l_safe
+        ent = (torch.log(l_safe) - d_glob / l_safe).clamp_min(0.0)
+        out_shape = orig_shape[:-1]
+        return idx_glob.reshape(out_shape), score.reshape(out_shape), ent.reshape(out_shape)
+
     def lm_head(self, x: torch.Tensor, use_npu: bool = True) -> torch.Tensor:
         """Execute chunked lm_head projection on AMD XDNA2 NPU (single input sync!) or CPU ref -> FP32 [..., vocab]."""
         orig_shape = x.shape
@@ -359,3 +426,12 @@ class DeliWeightStore:
         if getattr(self, "_w_file", None):
             self._w_file.close()
             self._w_file = None
+        for attr in ("_emb_q", "_emb_s"):
+            mm = getattr(self, attr, None)
+            if mm is not None:
+                if getattr(mm, "_mmap", None) is not None:
+                    try:
+                        mm._mmap.close()
+                    except Exception:
+                        pass
+                setattr(self, attr, None)

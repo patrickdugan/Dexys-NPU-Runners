@@ -1,14 +1,14 @@
-"""CLI entrypoint for the ANE-inspired Deli-Sliced AMD XDNA2 NPU Runner (Dory & Nanbeige)."""
+"""CLI entrypoint for the ANE-inspired Deli-Sliced AMD XDNA2 NPU Runner (Dory, Nanbeige 4.2/4.3 & Basil-1B)."""
 from __future__ import annotations
 
 import argparse
-import json
 import time
 from pathlib import Path
 
 import torch
 from transformers import AutoTokenizer
 
+from npu_deli.basil_runner import BASIL_DECODE_PRESETS, BasilNPURunner
 from npu_deli.bpd_deli_experiments import run_full_bpd_npu_suite
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS, convert_model
 from npu_deli.dory_runner import DoryNPURunner
@@ -22,31 +22,40 @@ def _resolve_model_dir(model_key: str, model_dir: Path | None) -> Path:
     return DEFAULT_MODELS_ROOT / MODEL_SPECS[model_key]["dir_name"]
 
 
-def _load_runner(model_key: str, model_dir: Path, use_npu: bool = True):
+def _load_runner(model_key: str, model_dir: Path, use_npu: bool = True, fast_mode: bool = True):
     backend = Xdna2DeliBackend(lm_head_xclbin=None) if use_npu else None
-    if model_key == "dory":
-        return backend, DoryNPURunner(model_dir, backend=backend, use_npu=use_npu)
-    if model_key == "nanbeige":
-        return backend, NanbeigeNPURunner(model_dir, backend=backend, use_npu=use_npu)
+    arch = MODEL_SPECS[model_key]["arch"]
+    if arch == "dory":
+        return backend, DoryNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
+    if arch == "nanbeige":
+        return backend, NanbeigeNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
+    if arch == "basil":
+        return backend, BasilNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
     raise ValueError(f"Unsupported model: {model_key}")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(prog="npu-deli", description="AMD XDNA2 Deli-Sliced NPU Runner for Dory & Nanbeige")
+    model_choices = list(MODEL_SPECS.keys())
+    ap = argparse.ArgumentParser(prog="npu-deli", description="AMD XDNA2 Deli-Sliced NPU Runner (Dory, Nanbeige 4.2/4.3 & Basil-1B)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_conv = sub.add_parser("convert", help="Stream-convert HuggingFace BF16 safetensors -> Q4_1 NPU checkpoint")
-    p_conv.add_argument("model", choices=["dory", "nanbeige", "all"])
+    p_conv.add_argument("model", choices=model_choices + ["all"])
     p_conv.add_argument("--out-dir", type=Path, default=None)
+    p_conv.add_argument("--local-dir", type=Path, default=None, help="Convert offline from a local HF checkpoint folder")
     p_conv.add_argument("--force", action="store_true")
 
-    p_gen = sub.add_parser("generate", help="Run greedy text generation on AMD XDNA2 NPU")
-    p_gen.add_argument("model", choices=["dory", "nanbeige"])
+    p_gen = sub.add_parser("generate", help="Run text generation on AMD XDNA2 NPU")
+    p_gen.add_argument("model", choices=model_choices)
     p_gen.add_argument("--prompt", type=str, required=True)
-    p_gen.add_argument("--max-tokens", type=int, default=32)
-    p_gen.add_argument("--loops", type=int, default=2)
+    p_gen.add_argument("--max-tokens", type=int, default=64)
+    p_gen.add_argument("--loops", type=int, default=None, help="Recurrent loops (default: 4 for Basil, 2 for Dory/Nanbeige)")
     p_gen.add_argument("--kv-mode", choices=["per_loop", "last_loop"], default="per_loop")
-    p_gen.add_argument("--model-dir", type=Path, default=None)
+    p_gen.add_argument("--basil-mode", choices=sorted(BASIL_DECODE_PRESETS.keys()), default="gated_of")
+    p_gen.add_argument("--no-think", action="store_true", help="Disable <think> block (Basil-1B)")
+    p_gen.add_argument("--seed", type=int, default=42)
+    p_gen.add_argument("--model-dir", type=Path, default=None, help="NPU checkpoint folder (or .gguf file for Nanbeige)")
+    p_gen.add_argument("--tokenizer-dir", type=Path, default=None, help="Optional tokenizer folder when passing a .gguf file")
     p_gen.add_argument("--cpu", action="store_true")
 
     p_bpd = sub.add_parser("bpd-study", help="Run full BPD + ANE deli-slicing NPU study (Studies 0-3 + EvalMath)")
@@ -57,26 +66,48 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.cmd == "convert":
-        targets = ["dory", "nanbeige"] if args.model == "all" else [args.model]
+        targets = ["dory", "nanbeige", "basil"] if args.model == "all" else [args.model]
         for k in targets:
-            convert_model(k, out_dir=args.out_dir if len(targets) == 1 else None, force=args.force)
+            convert_model(
+                k,
+                out_dir=args.out_dir if len(targets) == 1 else None,
+                force=args.force,
+                local_dir=args.local_dir if len(targets) == 1 else None,
+            )
         return
 
     if args.cmd == "generate":
         mdir = _resolve_model_dir(args.model, args.model_dir)
-        tok = AutoTokenizer.from_pretrained(str(mdir))
         backend, runner = _load_runner(args.model, mdir, use_npu=not args.cpu)
         try:
-            ids = torch.tensor([tok.encode(args.prompt, add_special_tokens=True)], dtype=torch.long)
-            eos_ids = {tok.eos_token_id} if tok.eos_token_id is not None else set()
-            t0 = time.perf_counter()
-            if isinstance(runner, DoryNPURunner):
-                out_ids = runner.generate_greedy(ids, max_new_tokens=args.max_tokens, n_loops=args.loops, eos_token_ids=eos_ids, kv_mode=args.kv_mode)
+            if isinstance(runner, BasilNPURunner):
+                text, stats = runner.generate(
+                    args.prompt,
+                    mode=args.basil_mode,
+                    max_new_tokens=args.max_tokens,
+                    think=not args.no_think,
+                    n_loops=args.loops,
+                    seed=args.seed,
+                )
+                print(f"Prompt: {args.prompt}")
+                print(
+                    f"Output ({stats.tokens} tok in {stats.elapsed_s:.2f}s, {stats.tps:.2f} tok/s e2e, "
+                    f"{stats.decode_tps:.2f} tok/s decode, TPF={stats.tpf:.2f}, fwds={stats.forward_passes}):\n{text}"
+                )
             else:
-                out_ids = runner.generate_greedy(ids, max_new_tokens=args.max_tokens, n_loops=args.loops, eos_token_ids=eos_ids)
-            dt = time.perf_counter() - t0
-            print(f"Prompt: {args.prompt}")
-            print(f"Output ({len(out_ids)} tok in {dt:.2f}s, {len(out_ids)/max(dt,1e-6):.2f} tok/s): {tok.decode(out_ids, skip_special_tokens=True)}")
+                tok_src = args.tokenizer_dir or (mdir if mdir.is_dir() else MODEL_SPECS[args.model]["repo_id"])
+                tok = AutoTokenizer.from_pretrained(str(tok_src))
+                ids = torch.tensor([tok.encode(args.prompt, add_special_tokens=True)], dtype=torch.long)
+                eos_ids = {tok.eos_token_id} if tok.eos_token_id is not None else set()
+                loops = args.loops if args.loops is not None else 2
+                t0 = time.perf_counter()
+                if isinstance(runner, DoryNPURunner):
+                    out_ids = runner.generate_greedy(ids, max_new_tokens=args.max_tokens, n_loops=loops, eos_token_ids=eos_ids, kv_mode=args.kv_mode)
+                else:
+                    out_ids = runner.generate_greedy(ids, max_new_tokens=args.max_tokens, n_loops=loops, eos_token_ids=eos_ids)
+                dt = time.perf_counter() - t0
+                print(f"Prompt: {args.prompt}")
+                print(f"Output ({len(out_ids)} tok in {dt:.2f}s, {len(out_ids)/max(dt,1e-6):.2f} tok/s): {tok.decode(out_ids, skip_special_tokens=True)}")
             if backend is not None:
                 print("NPU Stats:", backend.stats())
         finally:

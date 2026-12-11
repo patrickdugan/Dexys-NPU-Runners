@@ -1,0 +1,90 @@
+{
+  "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
+  "model_path": "Nanbeige4.3-3B-Q4_K_M.gguf",
+  "format": "gguf_direct",
+  "rope_theta": 120000000.0,
+  "num_layers": 22,
+  "default_loops": 2,
+  "has_rtm2": true,
+  "load_s": 218.52,
+  "gpu_vram_before_mib": 0,
+  "parity": {
+    "prompt": "The capital of France is",
+    "loops": 2,
+    "logit_cosine_npu_vs_cpu_ref": 0.9932,
+    "top1_npu": {
+      "id": 9965,
+      "text": "Paris"
+    },
+    "top1_cpu": {
+      "id": 9965,
+      "text": "Paris"
+    },
+    "top1_exact_match": true,
+    "captured_hooks": 45,
+    "expected_hooks": 45
+  },
+  "benchmarks": [
+    {
+      "loops": 1,
+      "batch_size": 1,
+      "prompt_tokens": 48,
+      "gen_tokens_per_stream": 32,
+      "prefill_s": 0.492,
+      "decode_tps_aggregate": 2.87,
+      "decode_tps_per_stream": 2.87,
+      "ms_per_step": 348.0,
+      "cpu_cores": 0.21,
+      "rss_gb": 6.01,
+      "npu_dispatches": 3008,
+      "gpu_vram_delta_mib": 0,
+      "sample": "lean lean lean lean lean lean lean lean stabilize stabilize stabilize stabilize stabilize stabilize stabilize"
+    },
+    {
+      "loops": 1,
+      "batch_size": 64,
+      "prompt_tokens": 48,
+      "gen_tokens_per_stream": 32,
+      "prefill_s": 0.834,
+      "decode_tps_aggregate": 128.25,
+      "decode_tps_per_stream": 2.0,
+      "ms_per_step": 499.0,
+      "cpu_cores": 1.39,
+      "rss_gb": 6.86,
+      "npu_dispatches": 3008,
+      "gpu_vram_delta_mib": 0,
+      "sample": "balance balanceBalance neurological  and- ignore in relation related relevant (  on * *     to the long- [1 lean leaning instability destabi"
+    },
+    {
+      "loops": 2,
+      "batch_size": 1,
+      "prompt_tokens": 48,
+      "gen_tokens_per_stream": 32,
+      "prefill_s": 0.936,
+      "decode_tps_aggregate": 1.02,
+      "decode_tps_per_stream": 1.02,
+      "ms_per_step": 981.7,
+      "cpu_cores": 0.13,
+      "rss_gb": 6.04,
+      "npu_dispatches": 5824,
+      "gpu_vram_delta_mib": 0,
+      "sample": "Your request is a bit ambiguous\u2014\"Write a short paragraph explaining **how a bicycle stays upright while moving/moving"
+    },
+    {
+      "loops": 2,
+      "batch_size": 64,
+      "prompt_tokens": 48,
+      "gen_tokens_per_stream": 32,
+      "prefill_s": 2.771,
+      "decode_tps_aggregate": 60.99,
+      "decode_tps_per_stream": 0.95,
+      "ms_per_step": 1049.4,
+      "cpu_cores": 1.4,
+      "rss_gb": 7.75,
+      "npu_dispatches": 5824,
+      "gpu_vram_delta_mib": 0,
+      "sample": "Your request is incomplete or unclear\u2014\"Write a short paragraph? Let me clarify: you asked for \u201cWrite"
+    }
+  ],
+  "gpu_vram_after_mib": 0
+}

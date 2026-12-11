@@ -1,10 +1,10 @@
-"""OpenAI-compatible HTTP server for Dory 1.0-4B & Nanbeige 4.2-3B on AMD Ryzen AI XDNA2 NPU.
+"""OpenAI-compatible HTTP server for Dory 1.0-4B, Nanbeige 4.2/4.3-3B & Basil-1B on AMD Ryzen AI XDNA2 NPU.
 
 Designed for Goose CLI / Desktop (`GOOSE_PROVIDER=openai`, `OPENAI_HOST=http://127.0.0.1:<port>`).
 Supports:
   - /v1/models and /v1/chat/completions (both streaming SSE and non-streaming JSON)
-  - Dory 1.0-4B native XML tool calling (<tool_call><function=...>...</tool_call>) -> OpenAI tool_calls
-  - Multi-turn KV prefix caching across Goose tool turns
+  - Dory 1.0-4B & Nanbeige 4.2/4.3 native XML tool calling (<tool_call><function=...>...</tool_call>) -> OpenAI tool_calls
+  - Basil-1B / Basil-1B-TSD looped block-diffusion decoding (gated_of, prefix_eb, lossless, stepwise, ancestral)
   - Live AMD XDNA2 NPU execution (0 MiB discrete GPU VRAM) with elastic --loops and --kv-mode
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from transformers import AutoTokenizer
 
+from npu_deli.basil_runner import BASIL_DECODE_PRESETS, BasilNPURunner
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS
 from npu_deli.dory_runner import DoryNPURunner
 from npu_deli.nanbeige_runner import NanbeigeNPURunner
@@ -158,41 +159,50 @@ class NpuChatEngine:
         self,
         model_key: str,
         model_dir: Path,
-        n_loops: int = 2,
+        n_loops: Optional[int] = None,
         kv_mode: str = "last_loop",
         enable_thinking: bool = False,
         default_max_tokens: int = 512,
         fast_mode: bool = True,
+        basil_mode: str = "gated_of",
+        tokenizer_dir: Optional[Path] = None,
     ) -> None:
         self.model_key = model_key
+        self.arch = MODEL_SPECS[model_key]["arch"]
         self.model_id = f"{model_key}-npu"
-        self.n_loops = n_loops
+        self.n_loops = n_loops if n_loops is not None else (4 if self.arch == "basil" else 2)
         self.kv_mode = kv_mode
         self.enable_thinking = enable_thinking
         self.default_max_tokens = default_max_tokens
         self.fast_mode = fast_mode
+        self.basil_mode = basil_mode
         self._lock = threading.Lock()
 
-        print(f"[npu-server] Loading tokenizer from {model_dir}...", flush=True)
-        self.tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
-        print(f"[npu-server] Opening AMD Ryzen AI XDNA2 NPU & loading resident Q4_1 BOs (mode={'fast' if fast_mode else 'mechinterp'})...", flush=True)
+        print(f"[npu-server] Opening AMD Ryzen AI XDNA2 NPU & loading resident BOs (model={model_key}, mode={'fast' if fast_mode else 'mechinterp'})...", flush=True)
         t0 = time.perf_counter()
         self.backend = Xdna2DeliBackend(lm_head_xclbin=None)
-        if model_key == "dory":
+        if self.arch == "dory":
+            self.tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_dir or model_dir))
             self.runner = DoryNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
-        elif model_key == "nanbeige":
+        elif self.arch == "nanbeige":
+            tok_src = tokenizer_dir or (model_dir if model_dir.is_dir() else MODEL_SPECS[model_key]["repo_id"])
+            self.tokenizer = AutoTokenizer.from_pretrained(str(tok_src))
             self.runner = NanbeigeNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
+        elif self.arch == "basil":
+            self.runner = BasilNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
+            self.tokenizer = self.runner.tokenizer
         else:
             raise ValueError(f"Unsupported model: {model_key}")
-        print(f"[npu-server] Ready ({self.model_id}, mode={'fast' if fast_mode else 'mechinterp'}, loops={n_loops}, kv={kv_mode}) in {time.perf_counter()-t0:.2f}s!", flush=True)
+        print(f"[npu-server] Ready ({self.model_id}, mode={'fast' if fast_mode else 'mechinterp'}, loops={self.n_loops}, kv={kv_mode}) in {time.perf_counter()-t0:.2f}s!", flush=True)
 
         self.stop_ids = set()
-        if self.tokenizer.eos_token_id is not None:
-            self.stop_ids.add(int(self.tokenizer.eos_token_id))
-        for tok_str in ("<|im_end|>", "<|endoftext|>", "</s>"):
-            tid = self.tokenizer.convert_tokens_to_ids(tok_str)
-            if isinstance(tid, int) and tid >= 0:
-                self.stop_ids.add(tid)
+        if self.arch != "basil":
+            if self.tokenizer.eos_token_id is not None:
+                self.stop_ids.add(int(self.tokenizer.eos_token_id))
+            for tok_str in ("<|im_end|>", "<|endoftext|>", "</s>"):
+                tid = self.tokenizer.convert_tokens_to_ids(tok_str)
+                if isinstance(tid, int) and tid >= 0:
+                    self.stop_ids.add(tid)
 
     def _sample_token(self, logits: torch.Tensor, temperature: float, top_p: float) -> int:
         if temperature <= 1e-4:
@@ -220,6 +230,41 @@ class NpuChatEngine:
     ) -> Dict[str, Any]:
         with self._lock:
             norm_msgs = _normalize_messages_for_template(messages)
+            max_new = min(int(max_tokens or self.default_max_tokens), 2048)
+
+            if isinstance(self.runner, BasilNPURunner):
+                align_blk = self.runner.block_size if self.runner.align_prompt_to_block else None
+                prompt_ids = self.runner.tokenizer.format_messages(
+                    norm_msgs, think=self.enable_thinking, align_block=align_blk
+                )
+                stats_before = self.backend.stats()
+                gen_ids, bstats = self.runner.generate_tokens(
+                    prompt_ids,
+                    mode=self.basil_mode,
+                    max_new_tokens=max_new,
+                    n_loops=self.n_loops,
+                    on_block_done=(lambda _toks: on_progress()) if on_progress else None,
+                )
+                stats_after = self.backend.stats()
+                npu_ops = (stats_after["mm_calls"] - stats_before["mm_calls"]) + (
+                    stats_after["dequant_calls"] - stats_before["dequant_calls"]
+                )
+                decoded = self.runner.tokenizer.decode(gen_ids, skip_special_tokens=False)
+                prose = re.sub(r"<think>.*?</think>", "", decoded, flags=re.DOTALL).strip() if not self.enable_thinking else decoded
+                finish_reason = "length" if len(gen_ids) >= max_new else "stop"
+                print(
+                    f"[npu-server] basil req done: prompt={len(prompt_ids)} tok, gen={len(gen_ids)} tok "
+                    f"({bstats.elapsed_s:.2f}s, {bstats.tps:.2f} tok/s, TPF={bstats.tpf:.2f}), npu_dispatches=+{npu_ops}",
+                    flush=True,
+                )
+                return {
+                    "content": prose,
+                    "tool_calls": [],
+                    "finish_reason": finish_reason,
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": len(gen_ids),
+                }
+
             try:
                 prompt = self.tokenizer.apply_chat_template(
                     norm_msgs,
@@ -514,12 +559,14 @@ def make_handler(engine: NpuChatEngine):
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="OpenAI-compatible AMD XDNA2 NPU Server for Goose")
-    ap.add_argument("--model", choices=["dory", "nanbeige"], default="dory")
-    ap.add_argument("--model-dir", type=Path, default=None)
+    ap.add_argument("--model", choices=list(MODEL_SPECS.keys()), default="dory")
+    ap.add_argument("--model-dir", type=Path, default=None, help="NPU checkpoint folder (or .gguf file for Nanbeige)")
+    ap.add_argument("--tokenizer-dir", type=Path, default=None, help="Optional tokenizer folder when serving a .gguf file")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18340)
-    ap.add_argument("--loops", type=int, default=2)
+    ap.add_argument("--loops", type=int, default=None, help="Recurrent loops (default: 4 for Basil, 2 for Dory/Nanbeige)")
     ap.add_argument("--kv-mode", choices=["per_loop", "last_loop"], default="last_loop")
+    ap.add_argument("--basil-mode", choices=sorted(BASIL_DECODE_PRESETS.keys()), default="gated_of")
     ap.add_argument("--mode", choices=["fast", "mechinterp"], default="fast", help="fast: low-CPU non-mechinterp pure NPU+RAM mode; mechinterp: full deli-slice hooks")
     ap.add_argument("--think", action="store_true")
     ap.add_argument("--max-tokens", type=int, default=512)
@@ -534,6 +581,8 @@ def main() -> None:
         enable_thinking=args.think,
         default_max_tokens=args.max_tokens,
         fast_mode=(args.mode == "fast"),
+        basil_mode=args.basil_mode,
+        tokenizer_dir=args.tokenizer_dir,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
     print(f"[npu-server] Listening on http://{args.host}:{args.port}/v1 (model={engine.model_id})", flush=True)

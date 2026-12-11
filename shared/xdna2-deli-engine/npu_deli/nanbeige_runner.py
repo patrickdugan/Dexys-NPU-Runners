@@ -1,4 +1,4 @@
-"""ANE-Inspired Deli-Sliced AMD XDNA2 NPU Runner for Nanbeige4.2-3B (Looped Transformer)."""
+"""ANE-Inspired Deli-Sliced AMD XDNA2 NPU Runner for Nanbeige 4.2-3B & 4.3-3B (Looped Transformer)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -15,6 +15,7 @@ from npu_deli.batched_utils import (
     sample_from_topk,
 )
 from npu_deli.deli_hooks import DeliHookBus, SliceSite
+from npu_deli.gguf_store import NanbeigeGGUFWeightStore
 from npu_deli.weights import DeliWeightStore
 from npu_deli.xdna2_backend import Xdna2DeliBackend, configure_low_cpu_host
 
@@ -53,7 +54,11 @@ class NanbeigeLoopCheckpoint:
 
 
 class NanbeigeNPURunner:
-    """Deli-sliced AMD XDNA2 NPU runner for Nanbeige4.2-3B (22 physical layers x num_loops)."""
+    """Deli-sliced AMD XDNA2 NPU runner for Nanbeige 4.2-3B & 4.3-3B (22 physical layers x num_loops).
+
+    Accepts either a converted Q4_1 NPU checkpoint directory (`manifest.json` + `weights_q4_1.bin`)
+    or a direct local `.gguf` file (`Q4_K_M`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`).
+    """
 
     def __init__(
         self,
@@ -61,13 +66,28 @@ class NanbeigeNPURunner:
         backend: Optional[Xdna2DeliBackend] = None,
         use_npu: bool = True,
         fast_mode: bool = False,
+        disk_cache_dir: Optional[Path] = None,
+        load_gguf_vocab: bool = False,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.use_npu = use_npu and (backend is not None)
         self.fast_mode = fast_mode
         if self.fast_mode:
             configure_low_cpu_host(1)
-        self.store = DeliWeightStore(model_dir, backend=backend if self.use_npu else None, preload_npu_bos=self.use_npu)
+        if self.model_dir.is_file() and self.model_dir.suffix.lower() == ".gguf":
+            self.store = NanbeigeGGUFWeightStore(
+                self.model_dir,
+                backend=backend if self.use_npu else None,
+                preload_npu_bos=self.use_npu,
+                load_vocab=load_gguf_vocab,
+                disk_cache_dir=disk_cache_dir,
+            )
+        else:
+            self.store = DeliWeightStore(
+                self.model_dir,
+                backend=backend if self.use_npu else None,
+                preload_npu_bos=self.use_npu,
+            )
         cfg = self.store.config
 
         self.vocab_size = int(cfg["vocab_size"])

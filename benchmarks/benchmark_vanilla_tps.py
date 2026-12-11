@@ -483,6 +483,102 @@ r.close(); b.close()
     raise RuntimeError(f"Missing BENCH_JSON for inkling: {p.stdout[-300:]}")
 
 
+def bench_basil_fast_subprocess(
+    model_dir: Path,
+    mode: str,
+    loops: int,
+    gen_tokens: int,
+    engine_dir: Path,
+    flm_dir: Path,
+    bridge_dll: Path,
+) -> Dict[str, Any]:
+    """Run Basil-1B in an isolated subprocess in non-mechinterp fast mode (1 passive CPU thread)."""
+    code = r"""
+import json, sys, time, psutil
+from pathlib import Path
+from npu_deli.xdna2_backend import Xdna2DeliBackend, configure_low_cpu_host
+from npu_deli.basil_runner import BasilNPURunner
+
+configure_low_cpu_host(1)
+model_dir = Path(sys.argv[1])
+mode = sys.argv[2]
+loops = int(sys.argv[3])
+gen_tokens = int(sys.argv[4])
+prompt = sys.argv[5]
+
+proc = psutil.Process()
+t_l0 = time.perf_counter()
+b = Xdna2DeliBackend(lm_head_xclbin=None)
+r = BasilNPURunner(model_dir, backend=b, use_npu=True, fast_mode=True)
+load_s = time.perf_counter() - t_l0
+
+# Warmup 1 block
+_ = r.generate(prompt, mode="stepwise", max_new_tokens=4, think=True, n_loops=loops, seed=42)
+
+st0 = b.stats()
+c0 = proc.cpu_times()
+text, gs = r.generate(prompt, mode=mode, max_new_tokens=gen_tokens, think=True, n_loops=loops, seed=42)
+c1 = proc.cpu_times()
+st1 = b.stats()
+cpu_cores = ((c1.user - c0.user) + (c1.system - c0.system)) / max(gs.elapsed_s, 1e-6)
+rss_gb = proc.memory_info().rss / (1024**3)
+out = {
+    "model": f"basil-1b ({mode}, loops={loops})",
+    "family": "basil-1b",
+    "backend": (
+        "mm_rtm2_glu fused Q4_K+BFP16 + shared-prefix block-diffusion + turbo (1 CPU thread)"
+        if b.has_rtm2
+        else "xdna2_deli_npu fast mode (dequant+mm, 1 CPU thread)"
+    ),
+    "load_s": round(load_s, 2),
+    "gen_tokens": gs.tokens,
+    "forward_passes": gs.forward_passes,
+    "tpf": round(gs.tpf, 2),
+    "ttft_s": round(gs.prefill_s, 3),
+    "decode_tps": round(gs.decode_tps, 2),
+    "e2e_tps": round(gs.tps, 2),
+    "cpu_cores": round(cpu_cores, 2),
+    "rss_gb": round(rss_gb, 2),
+    "npu_dispatches": (st1["mm_calls"] - st0["mm_calls"]) + (st1["dequant_calls"] - st0["dequant_calls"]),
+    "sample": text.strip().replace("\n", " ")[:140],
+}
+print("BENCH_JSON:" + json.dumps(out))
+r.close(); b.close()
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(engine_dir)
+    env["NPU_DELI_FLM_DIR"] = str(flm_dir)
+    env["NPU_DELI_BRIDGE_DLL"] = str(bridge_dll)
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["OMP_WAIT_POLICY"] = "PASSIVE"
+    env["NPU_DELI_SKIP_PMODE"] = "1"
+
+    time.sleep(1.5)
+    vram0 = gpu_vram_mib()
+    p = subprocess.run(
+        [sys.executable, "-c", code, str(model_dir), mode, str(loops), str(gen_tokens), PROMPT],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    vram1 = gpu_vram_mib()
+    if p.returncode != 0:
+        raise RuntimeError(f"basil-1b mode={mode} loops={loops} failed: {p.stderr[-500:]}")
+    for line in p.stdout.splitlines():
+        if line.startswith("BENCH_JSON:"):
+            res = json.loads(line[len("BENCH_JSON:"):])
+            res["gpu_vram_delta_mib"] = (vram1 - vram0) if (vram0 is not None and vram1 is not None) else None
+            print(
+                f"[OK] {res['model']:28s} | decode={res['decode_tps']:6.2f} tok/s (TPF={res['tpf']:.2f}, {res['gen_tokens']} tok) | "
+                f"CPU={res['cpu_cores']:.2f} cores | RSS={res['rss_gb']:.2f} GB",
+                flush=True,
+            )
+            return res
+    raise RuntimeError(f"Missing BENCH_JSON for basil: {p.stdout[-300:]}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Benchmark vanilla inference rollout TPS across AMD XDNA2 NPU models")
     ap.add_argument("--flm-dir", type=Path, required=True)
@@ -578,7 +674,18 @@ def main() -> None:
                 skipped.append({"model": f"nanbeige (loops={lp})", "reason": str(e)})
             _save()
 
-    # 5. Inkling-2-Mini (gguf-fast non-mechinterp mode: passes=1 & passes=3)
+    # 5. Basil-1B (non-mechinterp fast mode: lossless & gated_of, 64-token rollout)
+    basil_dir = args.models_root / "basil-1b-npu"
+    if basil_dir.exists():
+        for bmode in ("lossless", "gated_of"):
+            try:
+                results.append(bench_basil_fast_subprocess(basil_dir, bmode, 4, 64, engine_dir, args.flm_dir, bridge_dll))
+            except Exception as e:
+                print(f"[FAIL] basil-1b {bmode}: {e}", flush=True)
+                skipped.append({"model": f"basil-1b ({bmode})", "reason": str(e)})
+            _save()
+
+    # 6. Inkling-2-Mini (gguf-fast non-mechinterp mode: passes=1 & passes=3)
     if args.inkling_gguf and args.inkling_gguf.exists():
         for p in (1, 3):
             try:

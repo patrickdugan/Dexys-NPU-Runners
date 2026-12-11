@@ -95,3 +95,70 @@ def test_bpd_factor_flow_integration_fixture() -> None:
     delta = component_direction_patch(ledger, 0, 0.05, orientation=-1)
     audit = patch_reader_audit(reader, b2, b3, delta, max_dose=0.06, source_site=s_w)
     assert audit["decomposition_max_abs_error"] < 1e-12
+
+
+def test_basil_online_softmax_entropy_and_rotary() -> None:
+    """Verify Basil-1B chunked streaming online-softmax/entropy & halved RoPE match FP64 exact reference."""
+    import torch
+    from npu_deli.basil_runner import _apply_rotary_halved, _timestep_sinusoidal
+
+    torch.manual_seed(7)
+    M, V = 16, 4096
+    logits = torch.randn(M, V, dtype=torch.float32) * 3.5 + 12.0  # large offset tests cancellation resistance
+
+    # Exact FP64 reference
+    probs64 = F.softmax(logits.double(), dim=-1)
+    ref_score, ref_idx = probs64.max(dim=-1)
+    ref_ent = -(probs64 * probs64.clamp_min(1e-30).log()).sum(dim=-1)
+
+    # Chunked online accumulation across 4 chunks (exact logic of DeliWeightStore.lm_head_top1_entropy)
+    m_glob = torch.full((M,), float("-inf"), dtype=torch.float32)
+    l_glob = torch.zeros((M,), dtype=torch.float32)
+    d_glob = torch.zeros((M,), dtype=torch.float32)
+    idx_glob = torch.zeros((M,), dtype=torch.long)
+    for r0 in range(0, V, 1024):
+        y = logits[:, r0 : r0 + 1024]
+        mc, ic = y.max(dim=-1)
+        ic = ic + r0
+        shifted = y - mc.unsqueeze(-1)
+        ec = torch.exp(shifted)
+        lc = ec.sum(dim=-1)
+        dc = (ec * shifted).sum(dim=-1)
+        m_new = torch.maximum(m_glob, mc)
+        better = mc > m_glob
+        tied = (mc == m_glob) & (ic < idx_glob)
+        idx_glob = torch.where(better | tied, ic, idx_glob)
+        w_old = torch.where(l_glob > 0, torch.exp(m_glob - m_new), torch.zeros_like(m_new))
+        w_cur = torch.exp(mc - m_new)
+        d_old = torch.where(l_glob > 0, w_old * (d_glob + (m_glob - m_new) * l_glob), torch.zeros_like(m_new))
+        d_cur = w_cur * (dc + (mc - m_new) * lc)
+        l_glob = l_glob * w_old + lc * w_cur
+        d_glob = d_old + d_cur
+        m_glob = m_new
+
+    score = 1.0 / l_glob.clamp_min(1e-12)
+    ent = (torch.log(l_glob.clamp_min(1e-12)) - d_glob / l_glob.clamp_min(1e-12)).clamp_min(0.0)
+    assert torch.equal(idx_glob, ref_idx)
+    assert (score - ref_score.float()).abs().max().item() < 1e-5
+    assert (ent - ref_ent.float()).abs().max().item() < 1e-4
+
+    # Halved RoPE preserves L2 norm strictly
+    x = torch.randn(2, 4, 8, 64)
+    ang = torch.randn(2, 1, 8, 32)
+    y = _apply_rotary_halved(x, ang.cos(), ang.sin())
+    assert (y.norm(dim=-1) - x.norm(dim=-1)).abs().max().item() < 1e-5
+
+    # Timestep sinusoidal embedding shape & finiteness
+    te = _timestep_sinusoidal(torch.tensor([0.0, 0.5, 3.0]), dim=256)
+    assert te.shape == (3, 256) and torch.isfinite(te).all()
+
+
+def test_nanbeige_gguf_name_mapping() -> None:
+    from npu_deli.gguf_store import _gguf_to_hf_nanbeige_name
+
+    assert _gguf_to_hf_nanbeige_name("token_embd.weight") == "model.embed_tokens.weight"
+    assert _gguf_to_hf_nanbeige_name("output.weight") == "lm_head.weight"
+    assert _gguf_to_hf_nanbeige_name("output_norm.weight") == "model.norm.weight"
+    assert _gguf_to_hf_nanbeige_name("blk.5.attn_q.weight") == "model.layers.5.self_attn.q_proj.weight"
+    assert _gguf_to_hf_nanbeige_name("blk.21.ffn_down.weight") == "model.layers.21.mlp.down_proj.weight"
+
