@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer
 
-from npu_deli.basil_runner import BASIL_DECODE_PRESETS, BasilNPURunner
+from npu_deli.basil_runner import BASIL_BATCHED_MODES, BASIL_DECODE_PRESETS, BasilNPURunner
 from npu_deli.bpd_deli_experiments import run_full_bpd_npu_suite
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS, convert_model
 from npu_deli.dory_runner import DoryNPURunner
@@ -52,6 +52,13 @@ def main() -> None:
     p_gen.add_argument("--loops", type=int, default=None, help="Recurrent loops (default: 4 for Basil, 2 for Dory/Nanbeige)")
     p_gen.add_argument("--kv-mode", choices=["per_loop", "last_loop"], default="per_loop")
     p_gen.add_argument("--basil-mode", choices=sorted(BASIL_DECODE_PRESETS.keys()), default="gated_of")
+    p_gen.add_argument("--batch-size", type=int, default=1, help=">1 uses Continuous Batched DUO engine (Basil-1B)")
+    p_gen.add_argument("--batched-mode", choices=list(BASIL_BATCHED_MODES), default="eb_t030", help="Basil continuous-batching mode")
+    p_gen.add_argument("--steps-per-block", type=int, default=None, help="Passes per 32-tok block (Basil ancestral mode)")
+    p_gen.add_argument("--temperature", type=float, default=None, help="Sampling temperature (Basil ancestral / res)")
+    p_gen.add_argument("--top-p", type=float, default=None, help="Nucleus top-p (Basil ancestral / res)")
+    p_gen.add_argument("--gamma", type=float, default=None, help="Entropy budget gamma (Basil res mode)")
+    p_gen.add_argument("--min-shift", type=int, default=None, help="Minimum rolling prefix shift (Basil res mode)")
     p_gen.add_argument("--no-think", action="store_true", help="Disable <think> block (Basil-1B)")
     p_gen.add_argument("--seed", type=int, default=42)
     p_gen.add_argument("--model-dir", type=Path, default=None, help="NPU checkpoint folder (or .gguf file for Nanbeige)")
@@ -81,19 +88,42 @@ def main() -> None:
         backend, runner = _load_runner(args.model, mdir, use_npu=not args.cpu)
         try:
             if isinstance(runner, BasilNPURunner):
-                text, stats = runner.generate(
-                    args.prompt,
-                    mode=args.basil_mode,
-                    max_new_tokens=args.max_tokens,
-                    think=not args.no_think,
-                    n_loops=args.loops,
-                    seed=args.seed,
-                )
-                print(f"Prompt: {args.prompt}")
-                print(
-                    f"Output ({stats.tokens} tok in {stats.elapsed_s:.2f}s, {stats.tps:.2f} tok/s e2e, "
-                    f"{stats.decode_tps:.2f} tok/s decode, TPF={stats.tpf:.2f}, fwds={stats.forward_passes}):\n{text}"
-                )
+                if args.batch_size > 1:
+                    prompts_b = [args.prompt] * args.batch_size
+                    texts, bstats = runner.generate_batched(
+                        prompts_b,
+                        max_new_tokens=args.max_tokens,
+                        mode=args.batched_mode,
+                        bs=args.batch_size,
+                        n_loops=args.loops,
+                        think=not args.no_think,
+                        seed=args.seed,
+                    )
+                    print(
+                        f"Batched DUO bs={bstats.bs} ({bstats.mode}) | {bstats.n_prompts} prompts | "
+                        f"{bstats.total_tokens} tok in {bstats.elapsed_s:.2f}s | sys={bstats.sys_tps:.2f} tok/s | "
+                        f"steady={bstats.steady_sys_tps:.2f} tok/s ({bstats.per_req_tps:.2f}/req) | TPF={bstats.tpf:.2f}"
+                    )
+                    print(f"Sample 0:\n{texts[0]}")
+                else:
+                    text, stats = runner.generate(
+                        args.prompt,
+                        mode=args.basil_mode,
+                        max_new_tokens=args.max_tokens,
+                        think=not args.no_think,
+                        n_loops=args.loops,
+                        seed=args.seed,
+                        steps_per_block=args.steps_per_block,
+                        temperature=args.temperature,
+                        top_p=args.top_p,
+                        gamma=args.gamma,
+                        min_shift=args.min_shift,
+                    )
+                    print(f"Prompt: {args.prompt}")
+                    print(
+                        f"Output ({stats.tokens} tok in {stats.elapsed_s:.2f}s, {stats.tps:.2f} tok/s e2e, "
+                        f"{stats.decode_tps:.2f} tok/s decode, TPF={stats.tpf:.2f}, fwds={stats.forward_passes}):\n{text}"
+                    )
             else:
                 tok_src = args.tokenizer_dir or (mdir if mdir.is_dir() else MODEL_SPECS[args.model]["repo_id"])
                 tok = AutoTokenizer.from_pretrained(str(tok_src))

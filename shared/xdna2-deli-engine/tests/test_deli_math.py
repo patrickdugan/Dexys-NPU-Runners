@@ -153,6 +153,79 @@ def test_basil_online_softmax_entropy_and_rotary() -> None:
     assert te.shape == (3, 256) and torch.isfinite(te).all()
 
 
+def test_basil_duo_top2_res_and_presets() -> None:
+    from npu_deli.basil_runner import (
+        BASIL_BATCHED_MODES,
+        BASIL_DAG_PRESETS,
+        BASIL_DECODE_PRESETS,
+        BasilDuoNPURunner,
+        BasilNPURunner,
+        _build_res_mask,
+        eb_accept_mask,
+    )
+
+    assert BasilDuoNPURunner is BasilNPURunner
+    for m in ("stepwise", "lossless", "dag_order", "dag_tree", "prefix_eb", "gated_of", "self_of", "ancestral", "res"):
+        assert m in BASIL_DECODE_PRESETS
+    assert "dag_order" in BASIL_DAG_PRESETS and "dag_tree" in BASIL_DAG_PRESETS
+    assert "eb_t030" in BASIL_BATCHED_MODES
+
+    # Verify chunked streaming top-2 + entropy reduction matches full FP64 softmax
+    torch.manual_seed(7)
+    logits = torch.randn(5, 300, dtype=torch.float32) * 3.0
+    probs_ref = torch.softmax(logits.double(), dim=-1)
+    top2_ref = torch.topk(probs_ref, k=2, dim=-1, largest=True, sorted=True)
+    ent_ref = -(probs_ref * probs_ref.clamp_min(1e-30).log()).sum(dim=-1)
+
+    M, N = logits.shape
+    m1 = torch.full((M,), float("-inf"))
+    m2 = torch.full((M,), float("-inf"))
+    idx1 = torch.full((M,), N + 1, dtype=torch.long)
+    idx2 = torch.full((M,), N + 1, dtype=torch.long)
+    l_glob = torch.zeros((M,))
+    d_glob = torch.zeros((M,))
+    for r0 in range(0, N, 64):
+        yc = logits[:, r0 : min(r0 + 64, N)]
+        tv = torch.topk(yc, k=2, dim=-1, largest=True, sorted=True)
+        mc1, ic1 = tv.values[:, 0], tv.indices[:, 0].long() + r0
+        mc2, ic2 = tv.values[:, 1], tv.indices[:, 1].long() + r0
+        shifted = yc - mc1.unsqueeze(-1)
+        ec = torch.exp(shifted)
+        lc = ec.sum(dim=-1)
+        dc = (ec * shifted).sum(dim=-1)
+        m1_new = torch.maximum(m1, mc1)
+        w_old = torch.where(l_glob > 0, torch.exp(m1 - m1_new), torch.zeros_like(m1_new))
+        w_cur = torch.exp(mc1 - m1_new)
+        d_old = torch.where(l_glob > 0, w_old * (d_glob + (m1 - m1_new) * l_glob), torch.zeros_like(m1_new))
+        d_cur = w_cur * (dc + (mc1 - m1_new) * lc)
+        l_glob = l_glob * w_old + lc * w_cur
+        d_glob = d_old + d_cur
+        new_beats_1 = (mc1 > m1) | ((mc1 == m1) & (ic1 < idx1))
+        cand2_a = (m1 > mc2) | ((m1 == mc2) & (idx1 < ic2))
+        cand2_b = (mc1 > m2) | ((mc1 == m2) & (ic1 < idx2))
+        m2 = torch.where(new_beats_1, torch.where(cand2_a, m1, mc2), torch.where(cand2_b, mc1, m2))
+        idx2 = torch.where(new_beats_1, torch.where(cand2_a, idx1, ic2), torch.where(cand2_b, ic1, idx2))
+        idx1 = torch.where(new_beats_1, ic1, idx1)
+        m1 = m1_new
+
+    p1 = 1.0 / l_glob
+    p2 = torch.exp((m2 - m1).clamp(max=0.0)) / l_glob
+    ent = (torch.log(l_glob) - d_glob / l_glob).clamp_min(0.0)
+    assert torch.equal(idx1, top2_ref.indices[:, 0])
+    assert torch.equal(idx2, top2_ref.indices[:, 1])
+    assert (p1 - top2_ref.values[:, 0].float()).abs().max().item() < 1e-5
+    assert (p2 - top2_ref.values[:, 1].float()).abs().max().item() < 1e-5
+    assert (ent - ent_ref.float()).abs().max().item() < 1e-4
+
+    # Verify RES Eq. (6) acceptance mask and simultaneous-encode causal+bidirectional mask
+    acc = eb_accept_mask(torch.tensor([0.05, 0.08, 0.50, 1.20]), gamma=0.15)
+    assert acc.tolist() == [True, True, True, False]
+    rmask = _build_res_mask(cache_len=4, l_prev=3, w_den=2)
+    assert rmask.shape == (1, 1, 5, 9)
+    assert rmask[0, 0, 0, :5].all() and not rmask[0, 0, 0, 5:].any()
+    assert rmask[0, 0, 3:, :].all()
+
+
 def test_nanbeige_gguf_name_mapping() -> None:
     from npu_deli.gguf_store import _gguf_to_hf_nanbeige_name
 

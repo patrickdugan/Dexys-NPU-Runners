@@ -29,6 +29,7 @@ if str(THIS_DIR) not in sys.path:
 
 from transformers import AutoTokenizer
 from npu_deli.xdna2_backend import Xdna2DeliBackend, configure_low_cpu_host
+from npu_deli.basil_runner import BASIL_BATCHED_MODES, BasilNPURunner
 from npu_deli.dory_runner import DoryNPURunner
 from npu_deli.nanbeige_runner import NanbeigeNPURunner
 
@@ -46,14 +47,16 @@ def format_prompt(tok, prompt: str, raw: bool) -> List[int]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Batched Parallel Rollouts (B=1..512) on AMD XDNA2 NPU")
-    ap.add_argument("--model", choices=["dory", "nanbeige", "nanbeige4.2", "nanbeige4.3"], required=True)
+    ap.add_argument("--model", choices=["dory", "nanbeige", "nanbeige4.2", "nanbeige4.3", "basil", "basil-tsd"], required=True)
     ap.add_argument("--model-dir", type=Path, required=True, help="NPU checkpoint folder (or .gguf file for Nanbeige)")
     ap.add_argument("--tokenizer-dir", type=Path, default=None, help="Optional tokenizer folder when passing a .gguf file")
     ap.add_argument("--prompt", default="", help="Single prompt replicated --batch times (prefix-shared)")
     ap.add_argument("--prompts-file", type=Path, default=None, help="File with one prompt per line (or JSONL with 'prompt' key)")
-    ap.add_argument("--batch", type=int, default=128, help="Parallel streams when using --prompt (default: 128)")
-    ap.add_argument("--loops", type=int, default=None, help="Recurrent loops (default: model default=2)")
+    ap.add_argument("--batch", type=int, default=128, help="Parallel streams / Basil slots (default: 128; recommended 8-16 for Basil)")
+    ap.add_argument("--loops", type=int, default=None, help="Recurrent loops (default: 4 for Basil, 2 for Dory/Nanbeige)")
     ap.add_argument("--tokens", type=int, default=64, help="Max new tokens per stream")
+    ap.add_argument("--basil-batched-mode", choices=list(BASIL_BATCHED_MODES), default="eb_t030", help="Basil DUO continuous-batching mode")
+    ap.add_argument("--no-think", action="store_true", help="Disable <think> block (Basil-1B)")
     ap.add_argument("--temperature", type=float, default=0.8, help="Sampling temperature (0 = greedy)")
     ap.add_argument("--top-k", type=int, default=40)
     ap.add_argument("--top-p", type=float, default=0.95)
@@ -65,9 +68,52 @@ def main() -> None:
 
     configure_low_cpu_host(1)
     from npu_deli.converter import MODEL_SPECS
+    backend = Xdna2DeliBackend(lm_head_xclbin=None, pmode=args.pmode)
+
+    if args.model in ("basil", "basil-tsd"):
+        runner = BasilNPURunner(args.model_dir, backend=backend, fast_mode=True)
+        if args.prompts_file is not None:
+            prompts: List[str] = []
+            for line in args.prompts_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                prompts.append(json.loads(line)["prompt"] if line.startswith("{") else line)
+            bs = min(args.batch, len(prompts))
+        else:
+            p = args.prompt or "Solve for x: 3x^2 - 7x + 2 = 0. Show your steps."
+            bs = args.batch
+            prompts = [p] * bs
+        decoded, bstats = runner.generate_batched(
+            prompts,
+            max_new_tokens=args.tokens,
+            mode=args.basil_batched_mode,
+            bs=bs,
+            n_loops=args.loops,
+            think=not args.no_think,
+            seed=args.seed,
+        )
+        print(
+            f"[{args.model}] DUO Batched bs={bstats.bs} ({bstats.mode}) | {bstats.n_prompts} prompts | "
+            f"{bstats.total_tokens} tok | sys={bstats.sys_tps:.2f} tok/s | "
+            f"steady={bstats.steady_sys_tps:.2f} tok/s ({bstats.per_req_tps:.2f}/req) | "
+            f"TPF={bstats.tpf:.2f} | fwds={bstats.forward_passes} | 0 MiB GPU VRAM",
+            flush=True,
+        )
+        for i in range(min(3, len(decoded))):
+            print(f"  [{i}] {decoded[i].strip().replace(chr(10), ' ')[:140]}", flush=True)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("w", encoding="utf-8") as f:
+                for i, (p_txt, comp) in enumerate(zip(prompts, decoded)):
+                    f.write(json.dumps({"index": i, "prompt": p_txt, "completion": comp}, ensure_ascii=False) + "\n")
+            print(f"Saved {len(decoded)} rollouts to {args.out}", flush=True)
+        runner.close()
+        backend.close()
+        return
+
     tok_src = args.tokenizer_dir or (args.model_dir if args.model_dir.is_dir() else MODEL_SPECS[args.model]["repo_id"])
     tok = AutoTokenizer.from_pretrained(str(tok_src))
-    backend = Xdna2DeliBackend(lm_head_xclbin=None, pmode=args.pmode)
     cls = DoryNPURunner if args.model == "dory" else NanbeigeNPURunner
     runner = cls(args.model_dir, backend=backend, fast_mode=True)
 

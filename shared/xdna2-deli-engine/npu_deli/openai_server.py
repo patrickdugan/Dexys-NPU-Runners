@@ -238,12 +238,17 @@ class NpuChatEngine:
                     norm_msgs, think=self.enable_thinking, align_block=align_blk
                 )
                 stats_before = self.backend.stats()
+                gen_kw: Dict[str, Any] = {}
+                if self.basil_mode in ("ancestral", "res"):
+                    gen_kw["temperature"] = float(temperature)
+                    gen_kw["top_p"] = float(top_p)
                 gen_ids, bstats = self.runner.generate_tokens(
                     prompt_ids,
                     mode=self.basil_mode,
                     max_new_tokens=max_new,
                     n_loops=self.n_loops,
                     on_block_done=(lambda _toks: on_progress()) if on_progress else None,
+                    **gen_kw,
                 )
                 stats_after = self.backend.stats()
                 npu_ops = (stats_after["mm_calls"] - stats_before["mm_calls"]) + (
