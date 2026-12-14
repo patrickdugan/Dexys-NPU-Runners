@@ -104,6 +104,54 @@ MODEL_SPECS = {
             "tokenizer/chat_template.jinja",
         ],
     },
+    "qwen3-embed-8b": {
+        "repo_id": "Qwen/Qwen3-Embedding-8B",
+        "dir_name": "qwen3-embedding-8b-npu",
+        "arch": "qwen3_embed",
+        "meta_files": [
+            "config.json",
+            "modules.json",
+            "1_Pooling/config.json",
+            "config_sentence_transformers.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.json",
+            "merges.txt",
+        ],
+    },
+    "theta-200m": {
+        "repo_id": "weightspacelabs/theta-200M",
+        "dir_name": "theta-200m-npu",
+        "arch": "theta",
+        "weights_subdir": "model",
+        "meta_files": [
+            "config.json",
+            "model/config.json",
+            "preprocessing/lape_config.json",
+        ],
+    },
+    "theta-1b": {
+        "repo_id": "weightspacelabs/theta-1B",
+        "dir_name": "theta-1b-npu",
+        "arch": "theta",
+        "weights_subdir": "model",
+        "meta_files": [
+            "config.json",
+            "model/config.json",
+            "preprocessing/lape_config.json",
+        ],
+    },
+    "theta-3b": {
+        "repo_id": "weightspacelabs/theta-3B",
+        "dir_name": "theta-3b-npu",
+        "arch": "theta",
+        "weights_subdir": "model",
+        "meta_files": [
+            "config.json",
+            "model/config.json",
+            "preprocessing/lape_config.json",
+        ],
+    },
 }
 
 
@@ -241,11 +289,23 @@ def _canonical_basil_name(name: str) -> str:
     return name
 
 
+def _canonical_qwen3_embed_name(name: str) -> str:
+    if name == "embed_tokens.weight":
+        return "model.embed_tokens.weight"
+    if name == "norm.weight":
+        return "model.norm.weight"
+    if name.startswith("layers."):
+        return "model." + name
+    return name
+
+
 def _canonical_name(name: str, arch: str) -> str:
     if arch == "dory":
         return _canonical_dory_name(name)
     if arch == "basil":
         return _canonical_basil_name(name)
+    if arch == "qwen3_embed":
+        return _canonical_qwen3_embed_name(name)
     return name
 
 
@@ -257,6 +317,16 @@ def _is_basil_scalar_matrix(canon: str, shape: List[int]) -> bool:
     if "adaLN_modulation" in canon or "sigma_map" in canon or "loop_map" in canon:
         return True
     return not (N % 128 == 0 and K % 512 == 0)
+
+
+def _is_theta_scalar_matrix(canon: str, shape: List[int]) -> bool:
+    """Keep compact Theta IO, AdaLN, ConditionEmbedder & VAE sampler projections exact FP32 in scalars.pt."""
+    if len(shape) != 2:
+        return True
+    N, K = shape
+    if any(k in canon for k in ("input_layer", "output_layer", "adaln", "bottleneck", "sampler")):
+        return True
+    return not (N >= 512 and N % 512 == 0 and K >= 512 and K % 512 == 0)
 
 
 def _read_local_safetensors_header(path: Path) -> Tuple[int, dict]:
@@ -316,6 +386,8 @@ def convert_model(
     session = None if local_root is not None else _make_session(hf_token)
     auth_hdr = {"Authorization": f"Bearer {hf_token}"} if hf_token else None
     base_url = f"https://huggingface.co/{repo_id}/resolve/main"
+    weights_subdir = spec.get("weights_subdir", "")
+    weights_prefix = f"{weights_subdir}/" if weights_subdir else ""
 
     if local_root is not None:
         print(f"[{model_key}] Copying metadata & tokenizer files from local {local_root}...", flush=True)
@@ -330,12 +402,12 @@ def convert_model(
             data = src.read_bytes()
             dst.write_bytes(data)
             print(f"  copied {fn} ({len(data)/1024:.1f} KB)", flush=True)
-        idx_file = local_root / "model.safetensors.index.json"
+        idx_file = local_root / f"{weights_prefix}model.safetensors.index.json"
         if idx_file.exists():
             idx_json = json.loads(idx_file.read_text(encoding="utf-8"))
-            shard_files = sorted(set(idx_json["weight_map"].values()))
+            shard_files = sorted({f"{weights_prefix}{v}" for v in idx_json["weight_map"].values()})
         else:
-            shard_files = ["model.safetensors"]
+            shard_files = [f"{weights_prefix}model.safetensors"]
     else:
         print(f"[{model_key}] Downloading metadata & tokenizer files from {repo_id} (auth={'yes' if hf_token else 'anon'})...", flush=True)
         for fn in spec["meta_files"]:
@@ -351,11 +423,19 @@ def convert_model(
                 print(f"  optional {fn} skipped: {e}", flush=True)
 
         try:
-            idx_raw = _http_get_chunk(f"{base_url}/model.safetensors.index.json", headers_extra=auth_hdr)
+            idx_raw = _http_get_chunk(f"{base_url}/{weights_prefix}model.safetensors.index.json", headers_extra=auth_hdr)
             idx_json = json.loads(idx_raw.decode("utf-8"))
-            shard_files = sorted(set(idx_json["weight_map"].values()))
+            shard_files = sorted({f"{weights_prefix}{v}" for v in idx_json["weight_map"].values()})
         except Exception:
-            shard_files = ["model.safetensors"]
+            shard_files = [f"{weights_prefix}model.safetensors"]
+
+    # For models whose core config lives in a subfolder (e.g. Theta model/config.json), ensure top-level config.json has it
+    if weights_subdir and (out_dir / weights_subdir / "config.json").exists():
+        model_cfg = json.loads((out_dir / weights_subdir / "config.json").read_text(encoding="utf-8"))
+        top_cfg_path = out_dir / "config.json"
+        merged = json.loads(top_cfg_path.read_text(encoding="utf-8")) if top_cfg_path.exists() else {}
+        merged.update(model_cfg)
+        top_cfg_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
 
     print(f"[{model_key}] Resolving headers for {len(shard_files)} shard(s)...", flush=True)
     tensor_entries: List[Tuple[str, str, str, str, int, int, int, List[int], str]] = []
@@ -417,7 +497,11 @@ def convert_model(
                 f"[{total_streamed_bytes/1e9:.2f} GB @ {mb_s:.1f} MB/s]",
                 flush=True,
             )
-        elif t.ndim == 2 and not (arch == "basil" and _is_basil_scalar_matrix(canon, shape)):
+        elif (
+            t.ndim == 2
+            and not (arch == "basil" and _is_basil_scalar_matrix(canon, shape))
+            and not (arch == "theta" and _is_theta_scalar_matrix(canon, shape))
+        ):
             N, K = shape
             assert N % 128 == 0 and K % 512 == 0, f"Unexpected 2D shape {shape} for {canon}"
             blocks, rel = pack_q4_1_nx(t)
@@ -498,8 +582,8 @@ def convert_model(
     elapsed = time.perf_counter() - t_start
     total_disk = (
         weights_bin_path.stat().st_size
-        + embed_q_path.stat().st_size
-        + embed_s_path.stat().st_size
+        + (embed_q_path.stat().st_size if embed_q_path.exists() else 0)
+        + (embed_s_path.stat().st_size if embed_s_path.exists() else 0)
         + scalars_path.stat().st_size
     )
     manifest = {
@@ -516,7 +600,7 @@ def convert_model(
             "streamed_bf16_bytes": total_streamed_bytes,
             "conversion_seconds": round(elapsed, 2),
         },
-        "embed_q8_0": embed_meta,
+        "embed_q8_0": embed_meta if embed_meta else None,
         "scalars_keys": sorted(scalars.keys()),
         "q4_matrices": q4_meta,
     }

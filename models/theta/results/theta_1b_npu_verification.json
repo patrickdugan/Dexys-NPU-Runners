@@ -1,0 +1,120 @@
+{
+  "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
+  "model": "theta-1b-npu",
+  "d_model": 1536,
+  "num_layers_per_stack": 16,
+  "n_head": 12,
+  "has_rtm2": true,
+  "pmode": "turbo",
+  "load_s": 0.855,
+  "process_gpu_vram_before_mib": 0,
+  "shape_parity": [
+    {
+      "name": "lape_proj",
+      "shape": [
+        512,
+        512,
+        1536
+      ],
+      "cos": 0.999888,
+      "rel_l2": 0.01039,
+      "ms": 1.7
+    },
+    {
+      "name": "pos_mix",
+      "shape": [
+        512,
+        4608,
+        1536
+      ],
+      "cos": 0.9999,
+      "rel_l2": 0.01011,
+      "ms": 1.85
+    },
+    {
+      "name": "c_attn",
+      "shape": [
+        512,
+        1536,
+        4608
+      ],
+      "cos": 0.999979,
+      "rel_l2": 0.01044,
+      "ms": 2.35
+    },
+    {
+      "name": "c_proj",
+      "shape": [
+        512,
+        1536,
+        1536
+      ],
+      "cos": 0.999885,
+      "rel_l2": 0.01011,
+      "ms": 0.82
+    },
+    {
+      "name": "mlp.c_fc",
+      "shape": [
+        512,
+        1536,
+        6144
+      ],
+      "cos": 0.999827,
+      "rel_l2": 0.0104,
+      "ms": 4.68
+    },
+    {
+      "name": "mlp.c_proj",
+      "shape": [
+        512,
+        6144,
+        1536
+      ],
+      "cos": 0.999892,
+      "rel_l2": 0.01074,
+      "ms": 3.56
+    }
+  ],
+  "full_window_parity": {
+    "lape_source": "qwen3_embed_8b_npu (stream_layers=False)",
+    "num_windows": 1,
+    "tokens_per_window": 2048,
+    "valid_weight_tokens": 205,
+    "encoder_latent_cosine_valid_tokens_npu_vs_cpu_q4_1": 0.991257,
+    "encoder_latent_cosine_all_2048_npu_vs_cpu_q4_1": 0.983912,
+    "decoder_weight_cosine_npu_vs_cpu_q4_1": 0.990579,
+    "reconstructed_weight_cosine_vs_original": 0.9227,
+    "encode_npu_s": 8.267,
+    "encode_cpu_s": 35.3,
+    "decode_npu_s": 9.209,
+    "decode_cpu_s": 37.506,
+    "speedup_vs_cpu": 4.17
+  },
+  "hook_audit": {
+    "captured_sites": 33,
+    "expected_sites": 33
+  },
+  "roundtrip_benchmark": {
+    "num_windows": 1,
+    "weight_tokens": 2048,
+    "encode_s": 8.316,
+    "decode_s": 8.852,
+    "roundtrip_s": 17.167,
+    "encode_tok_per_sec": 246.3,
+    "decode_tok_per_sec": 231.4,
+    "encode_npu_dispatches": 264,
+    "decode_npu_dispatches": 264,
+    "functional_output_cosine": 0.8523,
+    "cpu_cores": 0.96,
+    "rss_gb": 1.04,
+    "process_gpu_vram_mib": 0
+  },
+  "qwen3_lape_live": {
+    "num_tensors": 6,
+    "lape_s": 3.128,
+    "lape_tok_per_sec": 142.89,
+    "desc_s": 0.369
+  },
+  "process_gpu_vram_after_mib": 0
+}

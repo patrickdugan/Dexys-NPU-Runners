@@ -26,6 +26,7 @@ from npu_deli.basil_runner import BASIL_DECODE_PRESETS, BasilNPURunner
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS
 from npu_deli.dory_runner import DoryNPURunner
 from npu_deli.nanbeige_runner import NanbeigeNPURunner
+from npu_deli.qwen3_embed_runner import Qwen3EmbeddingNPURunner
 from npu_deli.xdna2_backend import Xdna2DeliBackend
 
 
@@ -191,12 +192,17 @@ class NpuChatEngine:
         elif self.arch == "basil":
             self.runner = BasilNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
             self.tokenizer = self.runner.tokenizer
+        elif self.arch == "qwen3_embed":
+            self.runner = Qwen3EmbeddingNPURunner(
+                model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode, tokenizer_path=tokenizer_dir
+            )
+            self.tokenizer = self.runner.tokenizer
         else:
-            raise ValueError(f"Unsupported model: {model_key}")
+            raise ValueError(f"Unsupported model for HTTP server: {model_key}")
         print(f"[npu-server] Ready ({self.model_id}, mode={'fast' if fast_mode else 'mechinterp'}, loops={self.n_loops}, kv={kv_mode}) in {time.perf_counter()-t0:.2f}s!", flush=True)
 
         self.stop_ids = set()
-        if self.arch != "basil":
+        if self.arch not in ("basil", "qwen3_embed"):
             if self.tokenizer.eos_token_id is not None:
                 self.stop_ids.add(int(self.tokenizer.eos_token_id))
             for tok_str in ("<|im_end|>", "<|endoftext|>", "</s>"):
@@ -380,6 +386,33 @@ class NpuChatEngine:
                 "completion_tokens": len(gen_ids),
             }
 
+    def embed(
+        self,
+        inputs: List[str],
+        dimensions: Optional[int] = None,
+        instruct: Optional[str] = None,
+        normalize: bool = True,
+    ) -> Dict[str, Any]:
+        if not isinstance(self.runner, Qwen3EmbeddingNPURunner):
+            raise RuntimeError(f"Model {self.model_id} is not an embedding model (start server with --model qwen3-embed-8b)")
+        with self._lock:
+            vecs, est = self.runner.embed(
+                inputs, instruct=instruct, dimensions=dimensions, normalize=normalize, use_npu=True
+            )
+            print(
+                f"[npu-server] embed req done: {est.num_texts} texts, {est.total_tokens} tok "
+                f"in {est.elapsed_s:.2f}s ({est.tok_per_sec:.1f} tok/s), npu_dispatches=+{est.npu_dispatches}",
+                flush=True,
+            )
+            return {
+                "data": [
+                    {"object": "embedding", "embedding": vecs[i].tolist(), "index": i}
+                    for i in range(vecs.shape[0])
+                ],
+                "prompt_tokens": est.total_tokens,
+                "total_tokens": est.total_tokens,
+            }
+
     def close(self) -> None:
         self.runner.close()
         self.backend.close()
@@ -420,7 +453,41 @@ def make_handler(engine: NpuChatEngine):
                 self._send_json(404, {"error": f"Unknown path {self.path}"})
 
         def do_POST(self) -> None:
-            if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
+            path = self.path.rstrip("/")
+            if path in ("/v1/embeddings", "/embeddings"):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                req = json.loads(raw.decode("utf-8"))
+                inp = req.get("input", [])
+                if isinstance(inp, str):
+                    inputs = [inp]
+                elif isinstance(inp, list):
+                    inputs = [str(x) for x in inp]
+                else:
+                    self._send_json(400, {"error": "input must be string or list of strings"})
+                    return
+                dims = req.get("dimensions")
+                instruct = req.get("instruct")
+                normalize = bool(req.get("normalize", True))
+                try:
+                    res = engine.embed(inputs, dimensions=dims, instruct=instruct, normalize=normalize)
+                except RuntimeError as e:
+                    self._send_json(400, {"error": str(e)})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": res["data"],
+                        "model": engine.model_id,
+                        "usage": {
+                            "prompt_tokens": res["prompt_tokens"],
+                            "total_tokens": res["total_tokens"],
+                        },
+                    },
+                )
+                return
+            if path not in ("/v1/chat/completions", "/chat/completions"):
                 self._send_json(404, {"error": f"Unknown path {self.path}"})
                 return
             length = int(self.headers.get("Content-Length", "0"))

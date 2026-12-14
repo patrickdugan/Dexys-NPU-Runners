@@ -305,6 +305,8 @@ def _gguf_to_hf_nanbeige_name(gguf_name: str) -> str:
         mapping = {
             "attn_norm.weight": f"model.layers.{idx}.input_layernorm.weight",
             "ffn_norm.weight": f"model.layers.{idx}.post_attention_layernorm.weight",
+            "attn_q_norm.weight": f"model.layers.{idx}.self_attn.q_norm.weight",
+            "attn_k_norm.weight": f"model.layers.{idx}.self_attn.k_norm.weight",
             "attn_q.weight": f"model.layers.{idx}.self_attn.q_proj.weight",
             "attn_k.weight": f"model.layers.{idx}.self_attn.k_proj.weight",
             "attn_v.weight": f"model.layers.{idx}.self_attn.v_proj.weight",
@@ -668,4 +670,133 @@ class NanbeigeGGUFWeightStore:
         for _, _, _, bo in self._lm_head_chunks:
             bo.close()
         self._lm_head_chunks.clear()
+        for bo in getattr(self, "_scratch_bos", {}).values():
+            bo.close()
+        if hasattr(self, "_scratch_bos"):
+            self._scratch_bos.clear()
         self.gguf.close()
+
+
+class Qwen3EmbeddingGGUFWeightStore(NanbeigeGGUFWeightStore):
+    """Direct zero-copy mmap GGUF v3 -> AMD XDNA2 NPU Weight Store for Qwen3-Embedding (0.6B / 4B / 8B)."""
+
+    def __init__(
+        self,
+        gguf_path: Path,
+        backend: Optional[Xdna2DeliBackend] = None,
+        preload_npu_bos: bool = True,
+        load_vocab: bool = False,
+        disk_cache_dir: Optional[Path] = None,
+        stream_layers: bool = False,
+    ) -> None:
+        self._stream_layers = bool(stream_layers)
+        self._scratch_bos: Dict[int, Xdna2U8Buffer] = {}
+        super().__init__(
+            gguf_path,
+            backend=backend,
+            preload_npu_bos=preload_npu_bos and not self._stream_layers,
+            load_vocab=load_vocab,
+            disk_cache_dir=disk_cache_dir,
+        )
+        kv = self.gguf.kv
+        arch = str(kv.get("general.architecture", "qwen3"))
+
+        def _kv(suffix: str, default: Any) -> Any:
+            return kv.get(f"{arch}.{suffix}", kv.get(f"qwen3.{suffix}", default))
+
+        self.config["model_type"] = arch
+        self.config["rms_norm_eps"] = float(_kv("attention.layer_norm_rms_epsilon", 1e-6))
+        self.config["rope_theta"] = float(_kv("rope.freq_base", 1_000_000.0))
+        self.config["eos_token_id"] = int(kv.get("tokenizer.ggml.eos_token_id", 151643))
+        self.config["pad_token_id"] = int(kv.get("tokenizer.ggml.padding_token_id", 151643))
+
+    def _get_scratch_bo(self, nbytes: int) -> Xdna2U8Buffer:
+        assert self.backend is not None
+        bo = self._scratch_bos.get(nbytes)
+        if bo is None:
+            bo = self.backend.alloc_u8(nbytes)
+            self._scratch_bos[nbytes] = bo
+        return bo
+
+    def _pack_gguf_q4k(self, name: str) -> tuple[np.ndarray, int, int, int]:
+        meta = self.manifest["q4_matrices"][name]
+        gname = meta["gguf_name"]
+        raw, gtype, N, K = self.gguf.read_tensor_raw(gname)
+        N_pad = ((N + 511) // 512) * 512
+        q4k = self._pack_matrix_q4k(gname, raw, gtype, N, K, N_pad, cache_key=name.replace(".", "_"))
+        return q4k, N, K, N_pad
+
+    def linear(self, x: torch.Tensor, name: str, act_mode: int = 0, use_npu: bool = True) -> torch.Tensor:
+        if use_npu and self.backend is not None and self._stream_layers and name not in self._q4_bos:
+            orig_shape = x.shape
+            K = orig_shape[-1]
+            x2d = x.reshape(-1, K)
+            q4k, N, K_w, N_pad = self._pack_gguf_q4k(name)
+            assert K == K_w
+            bo = self._get_scratch_bo(q4k.size)
+            bo.copy_from(q4k)
+            y2d = self.backend.linear_multi_rtm2(x2d, [(bo, N_pad, act_mode)], K)[0]
+            if N_pad != N:
+                y2d = y2d[:, :N]
+            return y2d.reshape(*orig_shape[:-1], N)
+        return super().linear(x, name, act_mode=act_mode, use_npu=use_npu)
+
+    def linear_glu(self, x: torch.Tensor, gate_name: str, up_name: str, use_npu: bool = True) -> torch.Tensor:
+        if use_npu and self.backend is not None and self._use_rtm2 and self._stream_layers and (gate_name, up_name) not in self._glu_bos:
+            orig_shape = x.shape
+            K = orig_shape[-1]
+            x2d = x.reshape(-1, K)
+            b_g, Ng, Kg, N_pad = self._pack_gguf_q4k(gate_name)
+            b_u, Nu, Ku, N_pad_u = self._pack_gguf_q4k(up_name)
+            if Ng == Nu and Kg == Ku and N_pad == N_pad_u and (N_pad % 64) == 0:
+                cb = Kg // 256
+                g32 = b_g.reshape(N_pad // 64, cb, 2, 4736).transpose(0, 2, 1, 3).reshape(N_pad // 32, cb, 4736)
+                u32 = b_u.reshape(N_pad // 64, cb, 2, 4736).transpose(0, 2, 1, 3).reshape(N_pad // 32, cb, 4736)
+                inter = np.stack([u32, g32], axis=2).reshape(-1)
+                fbo = self._get_scratch_bo(inter.size)
+                fbo.copy_from(inter)
+                y2d = self.backend.linear_multi_rtm2(x2d, [(fbo, 2 * N_pad, 3)], K)[0]
+                if y2d.shape[-1] != Ng:
+                    y2d = y2d[:, :Ng]
+                return y2d.reshape(*orig_shape[:-1], Ng)
+        return super().linear_glu(x, gate_name, up_name, use_npu=use_npu)
+
+    def linear_multi(
+        self,
+        x: torch.Tensor,
+        names: list[str],
+        act_modes: Optional[list[int]] = None,
+        use_npu: bool = True,
+    ) -> list[torch.Tensor]:
+        acts = act_modes if act_modes is not None else [0] * len(names)
+        if (
+            use_npu
+            and self.backend is not None
+            and self._use_rtm2
+            and self._stream_layers
+            and tuple(names) not in self._fused_bos
+            and all(a == 0 for a in acts)
+        ):
+            orig_shape = x.shape
+            K = orig_shape[-1]
+            x2d = x.reshape(-1, K)
+            parts = []
+            slices: list[tuple[int, int]] = []
+            total_npad = 0
+            for n in names:
+                q4k, N_orig, K_w, N_pad = self._pack_gguf_q4k(n)
+                assert K == K_w
+                parts.append(q4k)
+                slices.append((N_orig, N_pad))
+                total_npad += N_pad
+            concat = np.concatenate(parts)
+            fbo = self._get_scratch_bo(concat.size)
+            fbo.copy_from(concat)
+            y_cat = self.backend.linear_multi_rtm2(x2d, [(fbo, total_npad, 0)], K)[0]
+            outs: list[torch.Tensor] = []
+            off = 0
+            for N_orig, N_pad in slices:
+                outs.append(y_cat[:, off : off + N_orig].reshape(*orig_shape[:-1], N_orig))
+                off += N_pad
+            return outs
+        return super().linear_multi(x, names, act_modes=act_modes, use_npu=use_npu)

@@ -21,6 +21,9 @@ class DeliWeightStore:
         model_dir: Path,
         backend: Optional[Xdna2DeliBackend] = None,
         preload_npu_bos: bool = True,
+        stream_layers: bool = False,
+        preload_fused_groups: Optional[list[list[str]]] = None,
+        preload_glu_pairs: Optional[list[tuple[str, str]]] = None,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.backend = backend
@@ -30,30 +33,40 @@ class DeliWeightStore:
             self.model_dir / "scalars.pt", map_location="cpu", weights_only=True
         )
 
-        # Memory-map weights_q4_1.bin and embed_q8_0
+        # Memory-map weights_q4_1.bin and optional embed_q8_0 (continuous weight-space models like Theta have none)
         self._w_file = open(self.model_dir / "weights_q4_1.bin", "rb")
         self._w_mm = mmap.mmap(self._w_file.fileno(), 0, access=mmap.ACCESS_READ)
 
-        emb = self.manifest["embed_q8_0"]
-        vocab, hidden = emb["shape"]
-        self._emb_group = emb["group_size"]
-        self._emb_q = np.memmap(self.model_dir / "embed_q8_0.bin", dtype=np.int8, mode="r", shape=(vocab, hidden))
-        self._emb_s = np.memmap(
-            self.model_dir / "embed_q8_0_scales.bin",
-            dtype=np.float16,
-            mode="r",
-            shape=(vocab, hidden // self._emb_group),
-        )
+        emb = self.manifest.get("embed_q8_0")
+        if emb:
+            vocab, hidden = emb["shape"]
+            self._emb_group = emb["group_size"]
+            self._emb_q = np.memmap(self.model_dir / "embed_q8_0.bin", dtype=np.int8, mode="r", shape=(vocab, hidden))
+            self._emb_s = np.memmap(
+                self.model_dir / "embed_q8_0_scales.bin",
+                dtype=np.float16,
+                mode="r",
+                shape=(vocab, hidden // self._emb_group),
+            )
+        else:
+            self._emb_group = 32
+            self._emb_q = None
+            self._emb_s = None
 
         self._q4_bos: Dict[str, Xdna2U8Buffer] = {}
         self._q4_npad: Dict[str, int] = {}
         self._fused_bos: Dict[tuple[str, ...], tuple[Xdna2U8Buffer, int, list[tuple[int, int]]]] = {}
         self._glu_bos: Dict[tuple[str, str], tuple[Xdna2U8Buffer, int, int]] = {}
         self._lm_head_chunks: list[tuple[int, int, int, Xdna2U8Buffer]] = []
+        self._scratch_bos: Dict[int, Xdna2U8Buffer] = {}
+        self._stream_layers: bool = bool(stream_layers)
         self._use_rtm2: bool = bool(self.backend is not None and getattr(self.backend, "has_rtm2", False))
 
-        if self.backend is not None and preload_npu_bos:
-            self._preload_all_bos()
+        if self.backend is not None and preload_npu_bos and not self._stream_layers:
+            self._preload_all_bos(
+                preload_fused_groups=preload_fused_groups,
+                preload_glu_pairs=preload_glu_pairs,
+            )
 
     def _raw_q4_slice(self, name: str) -> tuple[np.ndarray, int, int]:
         meta = self.manifest["q4_matrices"][name]
@@ -62,9 +75,67 @@ class DeliWeightStore:
         view = np.frombuffer(self._w_mm, dtype=np.uint8, count=nb, offset=off)
         return view, N, K
 
-    def _preload_all_bos(self) -> None:
+    def _get_scratch_bo(self, nbytes: int) -> Xdna2U8Buffer:
         assert self.backend is not None
+        bo = self._scratch_bos.get(nbytes)
+        if bo is None:
+            bo = self.backend.alloc_u8(nbytes)
+            self._scratch_bos[nbytes] = bo
+        return bo
+
+    def _pack_q4k_view(self, name: str) -> tuple[np.ndarray, int, int, int]:
+        assert self.backend is not None
+        view, N, K = self._raw_q4_slice(name)
+        N_pad = ((N + 511) // 512) * 512
+        q4k = self.backend.convert_q4_1_reordered_to_q4k(view, N, K, N_pad)
+        return q4k, N, K, N_pad
+
+    def _preload_all_bos(
+        self,
+        preload_fused_groups: Optional[list[list[str]]] = None,
+        preload_glu_pairs: Optional[list[tuple[str, str]]] = None,
+    ) -> None:
+        assert self.backend is not None
+        consumed: set[str] = set()
+        if self._use_rtm2 and preload_fused_groups:
+            for grp in preload_fused_groups:
+                if not all(n in self.manifest["q4_matrices"] for n in grp):
+                    continue
+                parts = []
+                slices: list[tuple[int, int]] = []
+                total_npad = 0
+                for n in grp:
+                    q4k, N_orig, _, N_pad = self._pack_q4k_view(n)
+                    parts.append(q4k)
+                    slices.append((N_orig, N_pad))
+                    total_npad += N_pad
+                concat = np.concatenate(parts)
+                fbo = self.backend.alloc_u8(concat.size)
+                fbo.copy_from(concat)
+                self._fused_bos[tuple(grp)] = (fbo, total_npad, slices)
+                consumed.update(grp)
+
+        if self._use_rtm2 and preload_glu_pairs:
+            for gate_name, up_name in preload_glu_pairs:
+                if gate_name not in self.manifest["q4_matrices"] or up_name not in self.manifest["q4_matrices"]:
+                    continue
+                b_g, Ng, Kg, N_pad = self._pack_q4k_view(gate_name)
+                b_u, Nu, Ku, N_pad_u = self._pack_q4k_view(up_name)
+                if Ng != Nu or Kg != Ku or N_pad != N_pad_u or (N_pad % 64) != 0:
+                    continue
+                cb = Kg // 256
+                g32 = b_g.reshape(N_pad // 64, cb, 2, 4736).transpose(0, 2, 1, 3).reshape(N_pad // 32, cb, 4736)
+                u32 = b_u.reshape(N_pad // 64, cb, 2, 4736).transpose(0, 2, 1, 3).reshape(N_pad // 32, cb, 4736)
+                inter = np.stack([u32, g32], axis=2).reshape(-1)
+                fbo = self.backend.alloc_u8(inter.size)
+                fbo.copy_from(inter)
+                self._glu_bos[(gate_name, up_name)] = (fbo, Ng, 2 * N_pad)
+                consumed.add(gate_name)
+                consumed.add(up_name)
+
         for name in self.manifest["q4_matrices"]:
+            if name in consumed:
+                continue
             if name == "lm_head.weight":
                 self._preload_lm_head_chunks(chunk_rows=32768 if self._use_rtm2 else 8192)
                 continue
@@ -147,14 +218,29 @@ class DeliWeightStore:
         assert K == K_w, f"{name}: input K={K} != weight K={K_w}"
 
         if use_npu and self.backend is not None:
-            bo = self._q4_bos[name]
-            if self._use_rtm2:
-                N_pad = self._q4_npad[name]
-                y2d = self.backend.linear_multi_rtm2(x2d, [(bo, N_pad, act_mode)], K)[0]
-                if N_pad != N:
-                    y2d = y2d[:, :N]
+            if name in self._q4_bos:
+                bo = self._q4_bos[name]
+                if self._use_rtm2:
+                    N_pad = self._q4_npad[name]
+                    y2d = self.backend.linear_multi_rtm2(x2d, [(bo, N_pad, act_mode)], K)[0]
+                    if N_pad != N:
+                        y2d = y2d[:, :N]
+                else:
+                    y2d = self.backend.linear_batched_q4_1(x2d, bo, K, N, act_mode=act_mode)
             else:
-                y2d = self.backend.linear_batched_q4_1(x2d, bo, K, N, act_mode=act_mode)
+                # On-demand streaming BO mode (~150 MB RAM total!)
+                if self._use_rtm2:
+                    q4k, _, _, N_pad = self._pack_q4k_view(name)
+                    bo = self._get_scratch_bo(q4k.size)
+                    bo.copy_from(q4k)
+                    y2d = self.backend.linear_multi_rtm2(x2d, [(bo, N_pad, act_mode)], K)[0]
+                    if N_pad != N:
+                        y2d = y2d[:, :N]
+                else:
+                    view, _, _ = self._raw_q4_slice(name)
+                    bo = self._get_scratch_bo(view.size)
+                    bo.copy_from(view)
+                    y2d = self.backend.linear_batched_q4_1(x2d, bo, K, N, act_mode=act_mode)
         else:
             w = self.dequant_matrix_cpu(name).to(torch.bfloat16)
             y2d = (x2d.to(torch.bfloat16).float() @ w.float().T)
@@ -239,6 +325,20 @@ class DeliWeightStore:
             if y2d.shape[-1] != N_orig:
                 y2d = y2d[:, :N_orig]
             return y2d.reshape(*orig_shape[:-1], N_orig)
+        if use_npu and self.backend is not None and self._use_rtm2 and self._stream_layers:
+            b_g, Ng, Kg, N_pad = self._pack_q4k_view(gate_name)
+            b_u, Nu, Ku, N_pad_u = self._pack_q4k_view(up_name)
+            if Ng == Nu and Kg == Ku and N_pad == N_pad_u and (N_pad % 64) == 0:
+                cb = Kg // 256
+                g32 = b_g.reshape(N_pad // 64, cb, 2, 4736).transpose(0, 2, 1, 3).reshape(N_pad // 32, cb, 4736)
+                u32 = b_u.reshape(N_pad // 64, cb, 2, 4736).transpose(0, 2, 1, 3).reshape(N_pad // 32, cb, 4736)
+                inter = np.stack([u32, g32], axis=2).reshape(-1)
+                fbo = self._get_scratch_bo(inter.size)
+                fbo.copy_from(inter)
+                y2d = self.backend.linear_multi_rtm2(x2d, [(fbo, 2 * N_pad, 3)], K)[0]
+                if y2d.shape[-1] != Ng:
+                    y2d = y2d[:, :Ng]
+                return y2d.reshape(*orig_shape[:-1], Ng)
         gate, up = self.linear_multi(x, [gate_name, up_name], act_modes=[2, 0], use_npu=use_npu)
         return (gate.float() * up.float()).to(torch.bfloat16)
 
@@ -265,6 +365,26 @@ class DeliWeightStore:
                     outs.append(y_cat[:, off : off + N_orig].reshape(*orig_shape[:-1], N_orig))
                     off += N_pad
                 return outs
+            if self._use_rtm2 and self._stream_layers and all(a == 0 for a in acts):
+                parts = []
+                slices_s: list[tuple[int, int]] = []
+                total_npad = 0
+                for n in names:
+                    q4k, N_orig, K_w, N_pad = self._pack_q4k_view(n)
+                    assert K == K_w, f"{n}: input K={K} != weight K={K_w}"
+                    parts.append(q4k)
+                    slices_s.append((N_orig, N_pad))
+                    total_npad += N_pad
+                concat = np.concatenate(parts)
+                fbo = self._get_scratch_bo(concat.size)
+                fbo.copy_from(concat)
+                y_cat = self.backend.linear_multi_rtm2(x2d, [(fbo, total_npad, 0)], K)[0]
+                outs_s: list[torch.Tensor] = []
+                off = 0
+                for N_orig, N_pad in slices_s:
+                    outs_s.append(y_cat[:, off : off + N_orig].reshape(*orig_shape[:-1], N_orig))
+                    off += N_pad
+                return outs_s
             projs = []
             orig_Ns = []
             for name, act in zip(names, acts):
@@ -516,6 +636,9 @@ class DeliWeightStore:
         for _, _, _, bo in self._lm_head_chunks:
             bo.close()
         self._lm_head_chunks.clear()
+        for bo in self._scratch_bos.values():
+            bo.close()
+        self._scratch_bos.clear()
         if getattr(self, "_w_mm", None):
             self._w_mm.close()
             self._w_mm = None

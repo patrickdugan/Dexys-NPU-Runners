@@ -1,4 +1,4 @@
-"""CLI entrypoint for the ANE-inspired Deli-Sliced AMD XDNA2 NPU Runner (Dory, Nanbeige 4.2/4.3 & Basil-1B)."""
+"""CLI entrypoint for the ANE-inspired Deli-Sliced AMD XDNA2 NPU Runner (Dory, Nanbeige, Basil, Qwen3-Embed & Theta)."""
 from __future__ import annotations
 
 import argparse
@@ -13,6 +13,8 @@ from npu_deli.bpd_deli_experiments import run_full_bpd_npu_suite
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS, convert_model
 from npu_deli.dory_runner import DoryNPURunner
 from npu_deli.nanbeige_runner import NanbeigeNPURunner
+from npu_deli.qwen3_embed_runner import Qwen3EmbeddingNPURunner
+from npu_deli.theta_runner import ThetaNPURunner
 from npu_deli.xdna2_backend import Xdna2DeliBackend
 
 
@@ -31,12 +33,16 @@ def _load_runner(model_key: str, model_dir: Path, use_npu: bool = True, fast_mod
         return backend, NanbeigeNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
     if arch == "basil":
         return backend, BasilNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
+    if arch == "qwen3_embed":
+        return backend, Qwen3EmbeddingNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
+    if arch == "theta":
+        return backend, ThetaNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
     raise ValueError(f"Unsupported model: {model_key}")
 
 
 def main() -> None:
     model_choices = list(MODEL_SPECS.keys())
-    ap = argparse.ArgumentParser(prog="npu-deli", description="AMD XDNA2 Deli-Sliced NPU Runner (Dory, Nanbeige 4.2/4.3 & Basil-1B)")
+    ap = argparse.ArgumentParser(prog="npu-deli", description="AMD XDNA2 Deli-Sliced NPU Runner (Dory, Nanbeige, Basil, Qwen3-Embed & Theta)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_conv = sub.add_parser("convert", help="Stream-convert HuggingFace BF16 safetensors -> Q4_1 NPU checkpoint")
@@ -69,6 +75,15 @@ def main() -> None:
     p_bpd.add_argument("model", choices=["dory", "nanbeige", "all"])
     p_bpd.add_argument("--out-dir", type=Path, default=Path("results"))
     p_bpd.add_argument("--model-dir", type=Path, default=None)
+
+    p_emb = sub.add_parser("embed", help="Compute text embeddings on AMD XDNA2 NPU (Qwen3-Embedding-8B)")
+    p_emb.add_argument("model", choices=["qwen3-embed-8b"], default="qwen3-embed-8b", nargs="?")
+    p_emb.add_argument("--text", action="append", required=True, help="Text to embed (repeatable)")
+    p_emb.add_argument("--instruct", type=str, default=None, help="Optional instruction prefix")
+    p_emb.add_argument("--dim", type=int, default=None, help="Optional Matryoshka output dim (32..4096)")
+    p_emb.add_argument("--model-dir", type=Path, default=None)
+    p_emb.add_argument("--stream-layers", action="store_true")
+    p_emb.add_argument("--cpu", action="store_true")
 
     args = ap.parse_args()
 
@@ -151,6 +166,33 @@ def main() -> None:
         for k in targets:
             mdir = _resolve_model_dir(k, args.model_dir if len(targets) == 1 else None)
             run_full_bpd_npu_suite(k, mdir, args.out_dir / f"{k}_bpd_npu_study.json")
+        return
+
+    if args.cmd == "embed":
+        mdir = _resolve_model_dir(args.model, args.model_dir)
+        backend = Xdna2DeliBackend(lm_head_xclbin=None) if not args.cpu else None
+        runner = Qwen3EmbeddingNPURunner(
+            mdir,
+            backend=backend,
+            use_npu=not args.cpu,
+            fast_mode=True,
+            stream_layers=True if args.stream_layers else None,
+        )
+        try:
+            vecs, est = runner.embed(args.text, instruct=args.instruct, dimensions=args.dim, normalize=True)
+            print(
+                f"Embedded {est.num_texts} text(s) -> {tuple(vecs.shape)} in {est.elapsed_s:.2f}s "
+                f"({est.tok_per_sec:.1f} tok/s, {est.npu_dispatches} NPU dispatches)"
+            )
+            for i in range(vecs.shape[0]):
+                print(f"  [{i}] norm={vecs[i].norm().item():.4f} head={[round(x, 4) for x in vecs[i, :6].tolist()]}")
+            if vecs.shape[0] >= 2:
+                sim = (vecs @ vecs.T).tolist()
+                print("  cosine similarity:", [[round(x, 4) for x in row] for row in sim])
+        finally:
+            runner.close()
+            if backend is not None:
+                backend.close()
         return
 
 

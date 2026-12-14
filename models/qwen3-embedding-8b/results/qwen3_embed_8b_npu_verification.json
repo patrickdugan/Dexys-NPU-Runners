@@ -1,0 +1,126 @@
+{
+  "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
+  "model": "qwen3-embedding-8b-npu",
+  "format": "xdna2_deli_q4_1_v1",
+  "num_layers": 36,
+  "hidden_size": 4096,
+  "stream_layers": false,
+  "has_rtm2": true,
+  "pmode": "turbo",
+  "load_s": 6.306,
+  "process_gpu_vram_before_mib": 0,
+  "shape_parity": [
+    {
+      "name": "qkv_fused",
+      "shape": [
+        64,
+        4096,
+        6144
+      ],
+      "cos": 0.99991,
+      "ms": 2.51
+    },
+    {
+      "name": "o_proj",
+      "shape": [
+        64,
+        4096,
+        4096
+      ],
+      "cos": 0.99993,
+      "ms": 1.41
+    },
+    {
+      "name": "swiglu_fused",
+      "shape": [
+        64,
+        4096,
+        12288
+      ],
+      "cos": 0.999771,
+      "ms": 5.14
+    },
+    {
+      "name": "down_proj",
+      "shape": [
+        64,
+        12288,
+        4096
+      ],
+      "cos": 0.999928,
+      "ms": 3.29
+    }
+  ],
+  "full_forward_parity": {
+    "embedding_cosine_npu_vs_cpu_q4_1": 0.997739,
+    "npu_s": 0.333,
+    "cpu_s": 72.295,
+    "speedup_vs_cpu": 217.02,
+    "npu_dispatches": 144
+  },
+  "hook_audit": {
+    "captured_sites": 37,
+    "expected_sites": 37
+  },
+  "retrieval_benchmark": {
+    "similarity_matrix": [
+      [
+        0.7377,
+        0.1212
+      ],
+      [
+        0.1081,
+        0.6362
+      ]
+    ],
+    "official_bf16_reference": [
+      [
+        0.7493,
+        0.0751
+      ],
+      [
+        0.088,
+        0.6318
+      ]
+    ],
+    "max_abs_diff_vs_bf16_ref": 0.0461,
+    "tokens": 89,
+    "elapsed_s": 0.774,
+    "tok_per_sec": 115.04
+  },
+  "theta_lape_benchmark": {
+    "num_tensors": 4,
+    "dim": 512,
+    "total_tokens": 296,
+    "elapsed_s": 1.448,
+    "tok_per_sec": 204.44,
+    "all_unit_norm": true
+  },
+  "throughput_benchmarks": [
+    {
+      "num_texts": 8,
+      "total_tokens": 176,
+      "packed_chunks": 1,
+      "elapsed_s": 0.835,
+      "tok_per_sec": 210.72,
+      "texts_per_sec": 9.58,
+      "cpu_cores": 0.65,
+      "rss_gb": 8.21,
+      "npu_dispatches": 144,
+      "process_gpu_vram_mib": 0
+    },
+    {
+      "num_texts": 24,
+      "total_tokens": 528,
+      "packed_chunks": 2,
+      "elapsed_s": 2.303,
+      "tok_per_sec": 229.29,
+      "texts_per_sec": 10.42,
+      "cpu_cores": 0.69,
+      "rss_gb": 8.27,
+      "npu_dispatches": 288,
+      "process_gpu_vram_mib": 0
+    }
+  ],
+  "process_gpu_vram_after_mib": 0
+}

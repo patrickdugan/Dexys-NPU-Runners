@@ -233,5 +233,47 @@ def test_nanbeige_gguf_name_mapping() -> None:
     assert _gguf_to_hf_nanbeige_name("output.weight") == "lm_head.weight"
     assert _gguf_to_hf_nanbeige_name("output_norm.weight") == "model.norm.weight"
     assert _gguf_to_hf_nanbeige_name("blk.5.attn_q.weight") == "model.layers.5.self_attn.q_proj.weight"
+    assert _gguf_to_hf_nanbeige_name("blk.5.attn_q_norm.weight") == "model.layers.5.self_attn.q_norm.weight"
+    assert _gguf_to_hf_nanbeige_name("blk.5.attn_k_norm.weight") == "model.layers.5.self_attn.k_norm.weight"
     assert _gguf_to_hf_nanbeige_name("blk.21.ffn_down.weight") == "model.layers.21.mlp.down_proj.weight"
+
+
+def test_qwen3_embed_and_theta_tokenizer_roundtrip() -> None:
+    import torch.nn as nn
+    from npu_deli.converter import MODEL_SPECS, _canonical_qwen3_embed_name, _is_theta_scalar_matrix
+    from npu_deli.qwen3_embed_runner import format_qwen3_instruct, theta_layer_string
+    from npu_deli.theta_runner import (
+        ThetaTokenizer,
+        attach_theta_signals,
+        make_theta_windows,
+        stitch_theta_windows,
+    )
+
+    assert "qwen3-embed-8b" in MODEL_SPECS
+    for k in ("theta-200m", "theta-1b", "theta-3b"):
+        assert k in MODEL_SPECS
+    assert _canonical_qwen3_embed_name("embed_tokens.weight") == "model.embed_tokens.weight"
+    assert _canonical_qwen3_embed_name("layers.35.self_attn.q_norm.weight") == "model.layers.35.self_attn.q_norm.weight"
+    assert _canonical_qwen3_embed_name("norm.weight") == "model.norm.weight"
+    assert _is_theta_scalar_matrix("autoencoder.encoder.input_layer.weight", [1024, 256])
+    assert _is_theta_scalar_matrix("autoencoder.decoder.transformer.transformer.0.adaln.linear.weight", [6144, 128])
+    assert not _is_theta_scalar_matrix("autoencoder.encoder.transformer.transformer.0.attn.c_attn.weight", [3072, 1024])
+    assert not _is_theta_scalar_matrix("autoencoder.encoder.position_embedding.mix.weight", [1024, 3072])
+    assert format_qwen3_instruct("T", "Q") == "Instruct: T\nQuery:Q"
+    assert theta_layer_string("0.weight", (16, 32)) == "name: 0.weight, shape: (16, 32)"
+
+    # Exact lossless roundtrip of ThetaTokenizer + windowing on a mixed Conv/BN/Linear network
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Conv2d(3, 8, 3), nn.BatchNorm2d(8), nn.Flatten(), nn.Linear(32, 10))
+    sd = {k: v.detach().clone() for k, v in net.state_dict().items()}
+    tok = ThetaTokenizer()
+    windows = make_theta_windows(sd, tok, window_size=2048)
+    assert len(windows) >= 1 and windows[0].tokens.shape == (2048, 256)
+    lape = {k: torch.randn(4096) for k, v in sd.items() if v.is_floating_point() and v.numel()}
+    attach_theta_signals(windows, torch.zeros(512), lape, sd, tok, signal_dim=512)
+    assert windows[0].signals["lape"].shape == (2048, 512)
+    stitched = stitch_theta_windows(windows)
+    rebuilt = tok.detokenize(stitched.tokens, stitched.mask, stitched.pos, sd)
+    for k, v in sd.items():
+        assert torch.equal(rebuilt[k], v), f"Mismatch on {k}"
 
