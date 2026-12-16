@@ -277,3 +277,58 @@ def test_qwen3_embed_and_theta_tokenizer_roundtrip() -> None:
     for k, v in sd.items():
         assert torch.equal(rebuilt[k], v), f"Mismatch on {k}"
 
+
+def test_nemotron35_embed_math_and_specs() -> None:
+    import math
+    from npu_deli.converter import MODEL_SPECS, _canonical_nemotron35_embed_name
+    from npu_deli.nemotron35_embed_runner import (
+        compute_ministral3_yarn_inv_freq,
+        compute_pixtral_axial_rope,
+        get_llama_4_attn_scale,
+        mark_nemotron_user_text,
+        pixtral_resize_shape,
+    )
+
+    for k in ("nemotron-3.5-embed-1b", "nemotron-3.5-embed-8b", "nemotron-3-embed-1b", "nemotron-3-embed-8b"):
+        assert k in MODEL_SPECS
+    assert _canonical_nemotron35_embed_name("language_model.embed_tokens.weight") == "model.embed_tokens.weight"
+    assert _canonical_nemotron35_embed_name("embed_tokens.weight") == "model.embed_tokens.weight"
+    assert _canonical_nemotron35_embed_name("layers.0.self_attn.q_proj.weight") == "language_model.layers.0.self_attn.q_proj.weight"
+    assert _canonical_nemotron35_embed_name("vision_tower.patch_conv.weight") == "vision_tower.patch_conv.weight"
+
+    # Pixtral resize alignment to patch_size * spatial_merge_size = 28
+    assert pixtral_resize_shape(1000, 2000, longest_edge=1120, eff_patch=28) == (560, 1120)
+    assert pixtral_resize_shape(100, 100, longest_edge=1120, eff_patch=28) == (112, 112)
+    assert mark_nemotron_user_text("[IMG] <tag>") == "[\u200cIMG] <\u200ctag>"
+
+    # 2D axial RoPE shape and orthogonality
+    cos2d, sin2d = compute_pixtral_axial_rope([(4, 6), (2, 4)], head_dim=64, rope_theta=10000.0)
+    assert cos2d.shape == (32, 64) and sin2d.shape == (32, 64)
+    assert torch.allclose(cos2d.pow(2) + sin2d.pow(2), torch.ones_like(cos2d), atol=1e-6)
+
+    # YaRN inv_freq + Llama-4 scaling
+    inv_freq, attn_scale = compute_ministral3_yarn_inv_freq(
+        {
+            "hidden_size": 2048,
+            "num_attention_heads": 24,
+            "head_dim": 128,
+            "max_position_embeddings": 262144,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 1000000.0,
+                "factor": 16.0,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "original_max_position_embeddings": 16384,
+            },
+        }
+    )
+    assert inv_freq.shape == (64,) and abs(attn_scale - 1.0) < 1e-6
+    s_short = get_llama_4_attn_scale(torch.tensor([0, 16383]), 0.1, 16384)
+    s_long = get_llama_4_attn_scale(torch.tensor([16384]), 0.1, 16384)
+    assert torch.allclose(s_short, torch.ones(2))
+    assert abs(s_long.item() - (1.0 + 0.1 * math.log(2.0))) < 1e-6
+
+

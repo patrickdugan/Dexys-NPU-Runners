@@ -152,6 +152,66 @@ MODEL_SPECS = {
             "preprocessing/lape_config.json",
         ],
     },
+    "nemotron-3.5-embed-1b": {
+        "repo_id": "nvidia/Nemotron-3.5-Embed-1B-BF16",
+        "dir_name": "nemotron-3.5-embed-1b-npu",
+        "arch": "nemotron35_embed",
+        "meta_files": [
+            "config.json",
+            "processor_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "modules.json",
+            "1_Pooling/config.json",
+            "config_sentence_transformers.json",
+            "sentence_bert_config.json",
+        ],
+    },
+    "nemotron-3.5-embed-8b": {
+        "repo_id": "nvidia/Nemotron-3.5-Embed-8B-BF16",
+        "dir_name": "nemotron-3.5-embed-8b-npu",
+        "arch": "nemotron35_embed",
+        "meta_files": [
+            "config.json",
+            "processor_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+            "modules.json",
+            "1_Pooling/config.json",
+            "config_sentence_transformers.json",
+            "sentence_bert_config.json",
+        ],
+    },
+    "nemotron-3-embed-1b": {
+        "repo_id": "nvidia/Nemotron-3-Embed-1B-BF16",
+        "dir_name": "nemotron-3-embed-1b-npu",
+        "arch": "nemotron35_embed",
+        "meta_files": [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "modules.json",
+            "1_Pooling/config.json",
+            "config_sentence_transformers.json",
+            "sentence_bert_config.json",
+        ],
+    },
+    "nemotron-3-embed-8b": {
+        "repo_id": "nvidia/Nemotron-3-Embed-8B-BF16",
+        "dir_name": "nemotron-3-embed-8b-npu",
+        "arch": "nemotron35_embed",
+        "meta_files": [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "modules.json",
+            "1_Pooling/config.json",
+            "config_sentence_transformers.json",
+            "sentence_bert_config.json",
+        ],
+    },
 }
 
 
@@ -299,6 +359,16 @@ def _canonical_qwen3_embed_name(name: str) -> str:
     return name
 
 
+def _canonical_nemotron35_embed_name(name: str) -> str:
+    if name in ("language_model.embed_tokens.weight", "embed_tokens.weight", "model.embed_tokens.weight"):
+        return "model.embed_tokens.weight"
+    if name == "norm.weight":
+        return "language_model.norm.weight"
+    if name.startswith("layers."):
+        return "language_model." + name
+    return name
+
+
 def _canonical_name(name: str, arch: str) -> str:
     if arch == "dory":
         return _canonical_dory_name(name)
@@ -306,6 +376,8 @@ def _canonical_name(name: str, arch: str) -> str:
         return _canonical_basil_name(name)
     if arch == "qwen3_embed":
         return _canonical_qwen3_embed_name(name)
+    if arch == "nemotron35_embed":
+        return _canonical_nemotron35_embed_name(name)
     return name
 
 

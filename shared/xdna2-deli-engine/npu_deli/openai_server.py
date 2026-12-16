@@ -26,6 +26,7 @@ from npu_deli.basil_runner import BASIL_DECODE_PRESETS, BasilNPURunner
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS
 from npu_deli.dory_runner import DoryNPURunner
 from npu_deli.nanbeige_runner import NanbeigeNPURunner
+from npu_deli.nemotron35_embed_runner import Nemotron35EmbedNPURunner
 from npu_deli.qwen3_embed_runner import Qwen3EmbeddingNPURunner
 from npu_deli.xdna2_backend import Xdna2DeliBackend
 
@@ -197,12 +198,17 @@ class NpuChatEngine:
                 model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode, tokenizer_path=tokenizer_dir
             )
             self.tokenizer = self.runner.tokenizer
+        elif self.arch == "nemotron35_embed":
+            self.runner = Nemotron35EmbedNPURunner(
+                model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode
+            )
+            self.tokenizer = self.runner.preprocessor
         else:
             raise ValueError(f"Unsupported model for HTTP server: {model_key}")
         print(f"[npu-server] Ready ({self.model_id}, mode={'fast' if fast_mode else 'mechinterp'}, loops={self.n_loops}, kv={kv_mode}) in {time.perf_counter()-t0:.2f}s!", flush=True)
 
         self.stop_ids = set()
-        if self.arch not in ("basil", "qwen3_embed"):
+        if self.arch not in ("basil", "qwen3_embed", "nemotron35_embed"):
             if self.tokenizer.eos_token_id is not None:
                 self.stop_ids.add(int(self.tokenizer.eos_token_id))
             for tok_str in ("<|im_end|>", "<|endoftext|>", "</s>"):
@@ -388,13 +394,31 @@ class NpuChatEngine:
 
     def embed(
         self,
-        inputs: List[str],
+        inputs: List[Any],
         dimensions: Optional[int] = None,
         instruct: Optional[str] = None,
         normalize: bool = True,
     ) -> Dict[str, Any]:
+        if isinstance(self.runner, Nemotron35EmbedNPURunner):
+            with self._lock:
+                vecs, est = self.runner.embed(
+                    inputs, prefix=instruct, dimensions=dimensions, normalize=normalize, use_npu=True
+                )
+                print(
+                    f"[npu-server] nemotron35 embed req done: {est.num_inputs} items ({est.num_images} img), "
+                    f"{est.total_tokens} tok in {est.elapsed_s:.2f}s ({est.tok_per_sec:.1f} tok/s), npu_dispatches=+{est.npu_dispatches}",
+                    flush=True,
+                )
+                return {
+                    "data": [
+                        {"object": "embedding", "embedding": vecs[i].tolist(), "index": i}
+                        for i in range(vecs.shape[0])
+                    ],
+                    "prompt_tokens": est.total_tokens,
+                    "total_tokens": est.total_tokens,
+                }
         if not isinstance(self.runner, Qwen3EmbeddingNPURunner):
-            raise RuntimeError(f"Model {self.model_id} is not an embedding model (start server with --model qwen3-embed-8b)")
+            raise RuntimeError(f"Model {self.model_id} is not an embedding model (start server with --model qwen3-embed-8b or nemotron-3.5-embed-1b)")
         with self._lock:
             vecs, est = self.runner.embed(
                 inputs, instruct=instruct, dimensions=dimensions, normalize=normalize, use_npu=True
@@ -459,15 +483,15 @@ def make_handler(engine: NpuChatEngine):
                 raw = self.rfile.read(length)
                 req = json.loads(raw.decode("utf-8"))
                 inp = req.get("input", [])
-                if isinstance(inp, str):
+                if isinstance(inp, (str, dict)):
                     inputs = [inp]
                 elif isinstance(inp, list):
-                    inputs = [str(x) for x in inp]
+                    inputs = [x if isinstance(x, dict) else str(x) for x in inp]
                 else:
-                    self._send_json(400, {"error": "input must be string or list of strings"})
+                    self._send_json(400, {"error": "input must be string, object, or list"})
                     return
                 dims = req.get("dimensions")
-                instruct = req.get("instruct")
+                instruct = req.get("prefix") if req.get("prefix") is not None else req.get("instruct")
                 normalize = bool(req.get("normalize", True))
                 try:
                     res = engine.embed(inputs, dimensions=dims, instruct=instruct, normalize=normalize)

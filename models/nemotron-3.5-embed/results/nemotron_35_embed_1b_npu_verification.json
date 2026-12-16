@@ -1,0 +1,193 @@
+{
+  "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
+  "model": "nemotron-3.5-embed-1b-npu",
+  "num_text_layers": 16,
+  "hidden_size": 2048,
+  "num_vision_layers": 24,
+  "vision_hidden_size": 1024,
+  "is_causal": false,
+  "stream_layers": false,
+  "has_rtm2": true,
+  "pmode": "turbo",
+  "load_s": 13.215,
+  "process_gpu_vram_before_mib": 0,
+  "shape_parity": [
+    {
+      "name": "vis_qkv_fused",
+      "shape": [
+        64,
+        1024,
+        3072
+      ],
+      "cos": 0.999889,
+      "ms": 19.6
+    },
+    {
+      "name": "vis_o_proj",
+      "shape": [
+        64,
+        1024,
+        1024
+      ],
+      "cos": 0.99994,
+      "ms": 6.29
+    },
+    {
+      "name": "vis_swiglu_fused",
+      "shape": [
+        64,
+        1024,
+        4096
+      ],
+      "cos": 0.999889,
+      "ms": 5.22
+    },
+    {
+      "name": "vis_down_proj",
+      "shape": [
+        64,
+        4096,
+        1024
+      ],
+      "cos": 0.999947,
+      "ms": 6.07
+    },
+    {
+      "name": "mm_patch_merger",
+      "shape": [
+        64,
+        4096,
+        1024
+      ],
+      "cos": 0.999956,
+      "ms": 1.37
+    },
+    {
+      "name": "mm_linear_1",
+      "shape": [
+        64,
+        1024,
+        2048
+      ],
+      "cos": 0.999949,
+      "ms": 5.12
+    },
+    {
+      "name": "mm_linear_2",
+      "shape": [
+        64,
+        2048,
+        2048
+      ],
+      "cos": 0.999943,
+      "ms": 13.88
+    },
+    {
+      "name": "lm_qkv_fused",
+      "shape": [
+        64,
+        2048,
+        5120
+      ],
+      "cos": 0.99993,
+      "ms": 6.31
+    },
+    {
+      "name": "lm_o_proj",
+      "shape": [
+        64,
+        3072,
+        2048
+      ],
+      "cos": 0.999936,
+      "ms": 6.38
+    },
+    {
+      "name": "lm_swiglu_fused",
+      "shape": [
+        64,
+        2048,
+        6144
+      ],
+      "cos": 0.999814,
+      "ms": 11.32
+    },
+    {
+      "name": "lm_down_proj",
+      "shape": [
+        64,
+        6144,
+        2048
+      ],
+      "cos": 0.999939,
+      "ms": 44.38
+    }
+  ],
+  "full_forward_parity": {
+    "multimodal": true,
+    "tokens": 125,
+    "vision_patches": 384,
+    "embedding_cosine_npu_vs_cpu_q4_1": 0.999585,
+    "npu_s": 4.732,
+    "cpu_s": 125.291,
+    "speedup_vs_cpu": 26.48,
+    "npu_dispatches": 163
+  },
+  "hook_audit": {
+    "captured_sites": 42,
+    "expected_sites": 42
+  },
+  "official_multimodal_retrieval": {
+    "image_source": "official_nvidia_nemo_png",
+    "image_size_orig": [
+      960,
+      540
+    ],
+    "scores": {
+      "nemo_image_text": 0.5274,
+      "nemo_text": 0.46,
+      "nemo_image": 0.5119,
+      "biology_text": 0.12
+    },
+    "official_1b_bf16_ref": {
+      "nemo_image_text": 0.521734,
+      "nemo_text": 0.457723,
+      "nemo_image": 0.509049,
+      "biology_text": 0.112573
+    },
+    "max_abs_diff_vs_1b_bf16_ref": 0.0074,
+    "query_s": 0.487,
+    "docs_s": 194.3,
+    "docs_vision_s": 171.547,
+    "docs_text_s": 22.426,
+    "docs_total_tokens": 1505,
+    "docs_vision_patches": 5600
+  },
+  "throughput_benchmarks": [
+    {
+      "num_texts": 8,
+      "total_tokens": 224,
+      "packed_chunks": 1,
+      "elapsed_s": 2.125,
+      "tok_per_sec": 105.43,
+      "texts_per_sec": 3.77,
+      "cpu_cores": 0.29,
+      "rss_gb": 2.12,
+      "npu_dispatches": 64,
+      "process_gpu_vram_mib": 0
+    },
+    {
+      "num_texts": 24,
+      "total_tokens": 686,
+      "packed_chunks": 2,
+      "elapsed_s": 4.871,
+      "tok_per_sec": 140.84,
+      "texts_per_sec": 4.93,
+      "cpu_cores": 0.38,
+      "rss_gb": 2.11,
+      "npu_dispatches": 128,
+      "process_gpu_vram_mib": 0
+    }
+  ],
+  "process_gpu_vram_after_mib": 0
+}
