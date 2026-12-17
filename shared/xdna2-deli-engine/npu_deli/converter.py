@@ -212,6 +212,30 @@ MODEL_SPECS = {
             "sentence_bert_config.json",
         ],
     },
+    "huginn": {
+        "repo_id": "tomg-group-umd/huginn-0125",
+        "dir_name": "huginn-0125-npu",
+        "arch": "huginn",
+        "meta_files": [
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+        ],
+    },
+    "huginn-0125": {
+        "repo_id": "tomg-group-umd/huginn-0125",
+        "dir_name": "huginn-0125-npu",
+        "arch": "huginn",
+        "meta_files": [
+            "config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+        ],
+    },
 }
 
 
@@ -369,6 +393,12 @@ def _canonical_nemotron35_embed_name(name: str) -> str:
     return name
 
 
+def _canonical_huginn_name(name: str) -> str:
+    if name == "transformer.wte.weight":
+        return "model.embed_tokens.weight"
+    return name
+
+
 def _canonical_name(name: str, arch: str) -> str:
     if arch == "dory":
         return _canonical_dory_name(name)
@@ -378,6 +408,8 @@ def _canonical_name(name: str, arch: str) -> str:
         return _canonical_qwen3_embed_name(name)
     if arch == "nemotron35_embed":
         return _canonical_nemotron35_embed_name(name)
+    if arch == "huginn":
+        return _canonical_huginn_name(name)
     return name
 
 
@@ -574,28 +606,49 @@ def convert_model(
             and not (arch == "basil" and _is_basil_scalar_matrix(canon, shape))
             and not (arch == "theta" and _is_theta_scalar_matrix(canon, shape))
         ):
-            N, K = shape
-            assert N % 128 == 0 and K % 512 == 0, f"Unexpected 2D shape {shape} for {canon}"
-            blocks, rel = pack_q4_1_nx(t)
-            reordered = reorder_q4_1_for_dequant(blocks, vertical_blocks=2, interleave_bytes=0)
-            f_bin.write(reordered.tobytes())
-            q4_meta[canon] = {
-                "shape": [N, K],
-                "offset": bin_offset,
-                "nbytes": int(reordered.nbytes),
-                "rel_l2": round(rel, 6),
-            }
-            bin_offset += int(reordered.nbytes)
-            rel_l2_list.append(rel)
-            if idx % 20 == 0 or canon == "lm_head.weight" or idx == len(tensor_entries):
-                f_bin.flush()
-                elapsed = time.perf_counter() - t_start
-                mb_s = (total_streamed_bytes / 1e6) / max(elapsed, 1e-6)
-                print(
-                    f"  [{idx:3d}/{len(tensor_entries)}] {canon} {shape} -> Q4_1 ({reordered.nbytes/1e6:.1f} MB, rel_l2={rel:.4f}) "
-                    f"[{total_streamed_bytes/1e9:.2f} GB @ {mb_s:.1f} MB/s]",
-                    flush=True,
-                )
+            def _pack_and_write(sub_name: str, sub_t: torch.Tensor) -> None:
+                nonlocal bin_offset
+                N_orig, K_orig = int(sub_t.shape[0]), int(sub_t.shape[1])
+                if arch == "huginn" and (N_orig % 128 != 0 or K_orig % 512 != 0):
+                    N_pad = ((N_orig + 127) // 128) * 128
+                    K_pad = ((K_orig + 511) // 512) * 512
+                    t_pad = torch.zeros((N_pad, K_pad), dtype=sub_t.dtype)
+                    t_pad[:N_orig, :K_orig] = sub_t
+                    sub_t = t_pad
+                else:
+                    N_pad, K_pad = N_orig, K_orig
+                    assert N_pad % 128 == 0 and K_pad % 512 == 0, f"Unexpected 2D shape {[N_orig, K_orig]} for {sub_name}"
+                blocks, rel = pack_q4_1_nx(sub_t)
+                reordered = reorder_q4_1_for_dequant(blocks, vertical_blocks=2, interleave_bytes=0)
+                f_bin.write(reordered.tobytes())
+                entry_m: dict = {
+                    "shape": [N_pad, K_pad],
+                    "offset": bin_offset,
+                    "nbytes": int(reordered.nbytes),
+                    "rel_l2": round(rel, 6),
+                }
+                if N_pad != N_orig or K_pad != K_orig:
+                    entry_m["orig_shape"] = [N_orig, K_orig]
+                q4_meta[sub_name] = entry_m
+                bin_offset += int(reordered.nbytes)
+                rel_l2_list.append(rel)
+                if idx % 10 == 0 or sub_name == "lm_head.weight" or idx == len(tensor_entries):
+                    f_bin.flush()
+                    elapsed = time.perf_counter() - t_start
+                    mb_s = (total_streamed_bytes / 1e6) / max(elapsed, 1e-6)
+                    print(
+                        f"  [{idx:3d}/{len(tensor_entries)}] {sub_name} {[N_orig, K_orig]}->{[N_pad, K_pad]} -> Q4_1 ({reordered.nbytes/1e6:.1f} MB, rel_l2={rel:.4f}) "
+                        f"[{total_streamed_bytes/1e9:.2f} GB @ {mb_s:.1f} MB/s]",
+                        flush=True,
+                    )
+
+            if arch == "huginn" and canon.endswith(".mlp.fc.weight"):
+                # Split fused GatedMLP.fc [2*I, D] into gate_proj + up_proj for native on-NPU SwiGLU (act_mode=3)
+                half = t.shape[0] // 2
+                _pack_and_write(canon.replace(".mlp.fc.weight", ".mlp.gate_proj.weight"), t[:half].contiguous())
+                _pack_and_write(canon.replace(".mlp.fc.weight", ".mlp.up_proj.weight"), t[half:].contiguous())
+            else:
+                _pack_and_write(canon, t)
         else:
             # Keep 2D conditioning matrices (e.g., Basil adaLN_modulation) in exact BF16 to save disk; 1D scalars in FP32.
             if t.ndim >= 2 and dtype_str == "BF16":

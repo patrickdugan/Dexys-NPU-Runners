@@ -12,6 +12,7 @@ from npu_deli.basil_runner import BASIL_BATCHED_MODES, BASIL_DECODE_PRESETS, Bas
 from npu_deli.bpd_deli_experiments import run_full_bpd_npu_suite
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS, convert_model
 from npu_deli.dory_runner import DoryNPURunner
+from npu_deli.huginn_runner import HuginnNPURunner
 from npu_deli.nanbeige_runner import NanbeigeNPURunner
 from npu_deli.nemotron35_embed_runner import Nemotron35EmbedNPURunner
 from npu_deli.qwen3_embed_runner import Qwen3EmbeddingNPURunner
@@ -30,6 +31,8 @@ def _load_runner(model_key: str, model_dir: Path, use_npu: bool = True, fast_mod
     arch = MODEL_SPECS[model_key]["arch"]
     if arch == "dory":
         return backend, DoryNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
+    if arch == "huginn":
+        return backend, HuginnNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
     if arch == "nanbeige":
         return backend, NanbeigeNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
     if arch == "basil":
@@ -154,9 +157,9 @@ def main() -> None:
                 tok = AutoTokenizer.from_pretrained(str(tok_src))
                 ids = torch.tensor([tok.encode(args.prompt, add_special_tokens=True)], dtype=torch.long)
                 eos_ids = {tok.eos_token_id} if tok.eos_token_id is not None else set()
-                loops = args.loops if args.loops is not None else 2
+                loops = args.loops if args.loops is not None else (32 if isinstance(runner, HuginnNPURunner) else 2)
                 t0 = time.perf_counter()
-                if isinstance(runner, DoryNPURunner):
+                if isinstance(runner, (DoryNPURunner, HuginnNPURunner)):
                     out_ids = runner.generate_greedy(ids, max_new_tokens=args.max_tokens, n_loops=loops, eos_token_ids=eos_ids, kv_mode=args.kv_mode)
                 else:
                     out_ids = runner.generate_greedy(ids, max_new_tokens=args.max_tokens, n_loops=loops, eos_token_ids=eos_ids)

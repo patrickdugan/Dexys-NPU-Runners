@@ -25,6 +25,7 @@ from transformers import AutoTokenizer
 from npu_deli.basil_runner import BASIL_DECODE_PRESETS, BasilNPURunner
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS
 from npu_deli.dory_runner import DoryNPURunner
+from npu_deli.huginn_runner import HuginnNPURunner
 from npu_deli.nanbeige_runner import NanbeigeNPURunner
 from npu_deli.nemotron35_embed_runner import Nemotron35EmbedNPURunner
 from npu_deli.qwen3_embed_runner import Qwen3EmbeddingNPURunner
@@ -172,7 +173,7 @@ class NpuChatEngine:
         self.model_key = model_key
         self.arch = MODEL_SPECS[model_key]["arch"]
         self.model_id = f"{model_key}-npu"
-        self.n_loops = n_loops if n_loops is not None else (4 if self.arch == "basil" else 2)
+        self.n_loops = n_loops if n_loops is not None else (32 if self.arch == "huginn" else (4 if self.arch == "basil" else 2))
         self.kv_mode = kv_mode
         self.enable_thinking = enable_thinking
         self.default_max_tokens = default_max_tokens
@@ -186,6 +187,9 @@ class NpuChatEngine:
         if self.arch == "dory":
             self.tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_dir or model_dir))
             self.runner = DoryNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
+        elif self.arch == "huginn":
+            self.tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_dir or model_dir))
+            self.runner = HuginnNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
         elif self.arch == "nanbeige":
             tok_src = tokenizer_dir or (model_dir if model_dir.is_dir() else MODEL_SPECS[model_key]["repo_id"])
             self.tokenizer = AutoTokenizer.from_pretrained(str(tok_src))
@@ -311,7 +315,7 @@ class NpuChatEngine:
                     on_progress()
                 chunk_ids = prompt_ids[start : start + chunk_sz]
                 ids_t = torch.tensor([chunk_ids], dtype=torch.long)
-                if isinstance(self.runner, DoryNPURunner):
+                if isinstance(self.runner, (DoryNPURunner, HuginnNPURunner)):
                     logits = self.runner.forward(
                         ids_t, n_loops=self.n_loops, kv_cache=kv, pos_offset=start, kv_mode=self.kv_mode
                     )
@@ -359,7 +363,7 @@ class NpuChatEngine:
                 if step + 1 >= max_new:
                     break
                 tok_t = torch.tensor([[next_tok]], dtype=torch.long)
-                if isinstance(self.runner, DoryNPURunner):
+                if isinstance(self.runner, (DoryNPURunner, HuginnNPURunner)):
                     logits = self.runner.forward(
                         tok_t, n_loops=self.n_loops, kv_cache=kv, pos_offset=pos, kv_mode=self.kv_mode
                     )

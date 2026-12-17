@@ -215,6 +215,10 @@ class DeliWeightStore:
         x2d = x.reshape(-1, K)
         meta = self.manifest["q4_matrices"][name]
         N, K_w = meta["shape"]
+        N_orig, K_orig = meta.get("orig_shape", [N, K_w])
+        if K == K_orig and K < K_w:
+            x2d = torch.nn.functional.pad(x2d, (0, K_w - K))
+            K = K_w
         assert K == K_w, f"{name}: input K={K} != weight K={K_w}"
 
         if use_npu and self.backend is not None:
@@ -247,7 +251,9 @@ class DeliWeightStore:
             if act_mode == 2:
                 y2d = torch.nn.functional.silu(y2d)
             y2d = y2d.to(torch.bfloat16)
-        return y2d.reshape(*orig_shape[:-1], N)
+        if N_orig != N:
+            y2d = y2d[:, :N_orig]
+        return y2d.reshape(*orig_shape[:-1], N_orig)
 
     def fuse_projections(self, groups: list[list[str]], drop_originals: bool = True) -> int:
         """Concatenate sibling Q4_K BOs along N into a single XRT BO (3-4 launches -> 1 launch on mm_rtm2_glu)."""
@@ -318,13 +324,19 @@ class DeliWeightStore:
         orig_shape = x.shape
         K = orig_shape[-1]
         x2d = x.reshape(-1, K)
+        meta_g = self.manifest["q4_matrices"][gate_name]
+        Ng_pad, Kg_w = meta_g["shape"]
+        Ng_orig, Kg_orig = meta_g.get("orig_shape", [Ng_pad, Kg_w])
+        if K == Kg_orig and K < Kg_w:
+            x2d = torch.nn.functional.pad(x2d, (0, Kg_w - K))
+            K = Kg_w
         key = (gate_name, up_name)
         if use_npu and self.backend is not None and key in self._glu_bos:
-            fbo, N_orig, N_total = self._glu_bos[key]
+            fbo, N_stored, N_total = self._glu_bos[key]
             y2d = self.backend.linear_multi_rtm2(x2d, [(fbo, N_total, 3)], K)[0]
-            if y2d.shape[-1] != N_orig:
-                y2d = y2d[:, :N_orig]
-            return y2d.reshape(*orig_shape[:-1], N_orig)
+            if y2d.shape[-1] != Ng_orig:
+                y2d = y2d[:, :Ng_orig]
+            return y2d.reshape(*orig_shape[:-1], Ng_orig)
         if use_npu and self.backend is not None and self._use_rtm2 and self._stream_layers:
             b_g, Ng, Kg, N_pad = self._pack_q4k_view(gate_name)
             b_u, Nu, Ku, N_pad_u = self._pack_q4k_view(up_name)
@@ -336,9 +348,9 @@ class DeliWeightStore:
                 fbo = self._get_scratch_bo(inter.size)
                 fbo.copy_from(inter)
                 y2d = self.backend.linear_multi_rtm2(x2d, [(fbo, 2 * N_pad, 3)], K)[0]
-                if y2d.shape[-1] != Ng:
-                    y2d = y2d[:, :Ng]
-                return y2d.reshape(*orig_shape[:-1], Ng)
+                if y2d.shape[-1] != Ng_orig:
+                    y2d = y2d[:, :Ng_orig]
+                return y2d.reshape(*orig_shape[:-1], Ng_orig)
         gate, up = self.linear_multi(x, [gate_name, up_name], act_modes=[2, 0], use_npu=use_npu)
         return (gate.float() * up.float()).to(torch.bfloat16)
 

@@ -332,3 +332,25 @@ def test_nemotron35_embed_math_and_specs() -> None:
     assert abs(s_long.item() - (1.0 + 0.1 * math.log(2.0))) < 1e-6
 
 
+def test_huginn_math_and_specs() -> None:
+    from npu_deli.converter import MODEL_SPECS, _canonical_huginn_name
+    from npu_deli.huginn_runner import apply_huginn_rotary, format_huginn_chat, precompute_huginn_freqs_cis
+
+    assert "huginn" in MODEL_SPECS and "huginn-0125" in MODEL_SPECS
+    assert _canonical_huginn_name("transformer.wte.weight") == "model.embed_tokens.weight"
+    assert _canonical_huginn_name("transformer.adapter.weight") == "transformer.adapter.weight"
+
+    freqs = precompute_huginn_freqs_cis(96, 16, 50000.0)
+    assert freqs.shape == (1, 16, 1, 48, 2)
+    q = torch.randn(1, 16, 55, 96)
+    k = torch.randn(1, 16, 55, 96)
+    qr, kr = apply_huginn_rotary(q, k, freqs)
+    assert qr.shape == q.shape and kr.shape == k.shape
+    # Complex rotation is strictly norm-preserving
+    assert torch.allclose(qr.norm(dim=-1), q.norm(dim=-1), atol=1e-5)
+    assert torch.allclose(kr.norm(dim=-1), k.norm(dim=-1), atol=1e-5)
+    chat = format_huginn_chat("Hi")
+    assert "<|begin_header|>Huginn<|end_header|>" in chat
+
+
+

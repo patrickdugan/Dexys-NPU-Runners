@@ -1,0 +1,170 @@
+{
+  "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
+  "model": "huginn-0125-npu",
+  "architecture": "2 + 4xR + 2 SandwichBlock",
+  "hidden_size": 5280,
+  "num_heads": 55,
+  "head_dim": 96,
+  "intermediate_size": 17920,
+  "stream_layers": false,
+  "has_rtm2": true,
+  "pmode": "turbo",
+  "load_s": 9.397,
+  "process_gpu_vram_before_mib": 0,
+  "shape_parity": [
+    {
+      "name": "adapter",
+      "shape": [
+        64,
+        10560,
+        5280
+      ],
+      "cos": 0.99991,
+      "ms": 10.23
+    },
+    {
+      "name": "Wqkv_fused",
+      "shape": [
+        64,
+        5280,
+        15840
+      ],
+      "cos": 0.999876,
+      "ms": 5.72
+    },
+    {
+      "name": "attn_proj",
+      "shape": [
+        64,
+        5280,
+        5280
+      ],
+      "cos": 0.999911,
+      "ms": 2.79
+    },
+    {
+      "name": "swiglu_fused",
+      "shape": [
+        64,
+        5280,
+        17920
+      ],
+      "cos": 0.999891,
+      "ms": 16.0
+    },
+    {
+      "name": "mlp_proj",
+      "shape": [
+        64,
+        17920,
+        5280
+      ],
+      "cos": 0.999917,
+      "ms": 16.14
+    },
+    {
+      "name": "lm_head",
+      "shape": [
+        64,
+        5280,
+        65536
+      ],
+      "cos": 0.99995,
+      "ms": 364.31
+    }
+  ],
+  "full_forward_parity": {
+    "n_loops": 2,
+    "executed_blocks": 12,
+    "logit_cosine_npu_vs_cpu_q4_1": 0.99994,
+    "latent_cosine_npu_vs_cpu_q4_1": 0.999611,
+    "top1_npu": " the",
+    "top1_cpu": " the",
+    "top1_match": true,
+    "npu_s": 1.107,
+    "cpu_s": 132.487,
+    "speedup_vs_cpu": 119.63
+  },
+  "hook_audit": {
+    "captured_sites": 13,
+    "expected_sites": 13
+  },
+  "recurrence_sweep": [
+    {
+      "n_loops": 1,
+      "executed_blocks": 8,
+      "prompt_tokens": 41,
+      "generated_tokens": 16,
+      "prefill_s": 1.388,
+      "prefill_tps": 29.55,
+      "decode_s": 9.062,
+      "decode_tps": 1.77,
+      "cpu_cores": 1.38,
+      "rss_gb": 2.2,
+      "npu_dispatches": 544,
+      "process_gpu_vram_mib": 0,
+      "output": "You are currently assigned as a teacher who has assigned the school as an educational institution"
+    },
+    {
+      "n_loops": 4,
+      "executed_blocks": 20,
+      "prompt_tokens": 41,
+      "generated_tokens": 7,
+      "prefill_s": 1.468,
+      "prefill_tps": 27.93,
+      "decode_s": 6.341,
+      "decode_tps": 1.1,
+      "cpu_cores": 1.06,
+      "rss_gb": 2.22,
+      "npu_dispatches": 680,
+      "process_gpu_vram_mib": 0,
+      "output": "The capital of France is Paris."
+    },
+    {
+      "n_loops": 8,
+      "executed_blocks": 36,
+      "prompt_tokens": 41,
+      "generated_tokens": 7,
+      "prefill_s": 1.749,
+      "prefill_tps": 23.44,
+      "decode_s": 9.332,
+      "decode_tps": 0.75,
+      "cpu_cores": 0.85,
+      "rss_gb": 2.26,
+      "npu_dispatches": 1224,
+      "process_gpu_vram_mib": 0,
+      "output": "The capital of France is Paris."
+    },
+    {
+      "n_loops": 16,
+      "executed_blocks": 68,
+      "prompt_tokens": 41,
+      "generated_tokens": 1,
+      "prefill_s": 3.183,
+      "prefill_tps": 12.88,
+      "decode_s": 2.433,
+      "decode_tps": 0.41,
+      "cpu_cores": 0.59,
+      "rss_gb": 2.32,
+      "npu_dispatches": 578,
+      "process_gpu_vram_mib": 0,
+      "output": "Paris"
+    },
+    {
+      "n_loops": 32,
+      "executed_blocks": 132,
+      "prompt_tokens": 41,
+      "generated_tokens": 1,
+      "prefill_s": 5.922,
+      "prefill_tps": 6.92,
+      "decode_s": 3.857,
+      "decode_tps": 0.26,
+      "cpu_cores": 0.44,
+      "rss_gb": 2.43,
+      "npu_dispatches": 1122,
+      "process_gpu_vram_mib": 0,
+      "output": "Paris"
+    }
+  ],
+  "process_gpu_vram_after_mib": 0
+}
