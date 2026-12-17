@@ -62,7 +62,7 @@ def main() -> None:
     p_gen.add_argument("--prompt", type=str, required=True)
     p_gen.add_argument("--max-tokens", type=int, default=64)
     p_gen.add_argument("--loops", type=int, default=None, help="Recurrent loops (default: 4 for Basil, 2 for Dory/Nanbeige)")
-    p_gen.add_argument("--kv-mode", choices=["per_loop", "last_loop"], default="per_loop")
+    p_gen.add_argument("--kv-mode", choices=["per_loop", "last_loop", "compress_anchor", "compress_anchor4"], default="per_loop")
     p_gen.add_argument("--basil-mode", choices=sorted(BASIL_DECODE_PRESETS.keys()), default="gated_of")
     p_gen.add_argument("--batch-size", type=int, default=1, help=">1 uses Continuous Batched DUO engine (Basil-1B)")
     p_gen.add_argument("--batched-mode", choices=list(BASIL_BATCHED_MODES), default="eb_t030", help="Basil continuous-batching mode")

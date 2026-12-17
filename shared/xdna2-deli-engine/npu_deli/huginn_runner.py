@@ -230,6 +230,7 @@ class HuginnNPURunner:
         kv_key: Tuple[str, int, int],
         kv_cache: Optional[Dict[Any, Tuple[torch.Tensor, torch.Tensor]]],
         use_npu: bool,
+        commit_kv: bool = True,
     ) -> torch.Tensor:
         """Execute one Huginn SandwichBlock: norm_2(attn(norm_1(x)) + x) -> norm_4(mlp(norm_3(x)) + x)."""
         B, S, E = x.shape
@@ -258,7 +259,8 @@ class HuginnNPURunner:
                 pk, pv = kv_cache[kv_key]
                 k = torch.cat([pk, k], dim=2)
                 v = torch.cat([pv, v], dim=2)
-            kv_cache[kv_key] = (k, v)
+            if commit_kv:
+                kv_cache[kv_key] = (k, v)
 
         k_att, v_att = k, v
         if self.kv_groups > 1:
@@ -311,6 +313,7 @@ class HuginnNPURunner:
         kv_cache: Optional[Dict[Any, Tuple[torch.Tensor, torch.Tensor]]] = None,
         pos_offset: int = 0,
         kv_mode: str = "per_loop",
+        anchor_loops: int = 8,
         init_scale: float = 1.0,
         input_states: Optional[torch.Tensor] = None,
         use_npu: Optional[bool] = None,
@@ -318,7 +321,15 @@ class HuginnNPURunner:
         generator: Optional[torch.Generator] = None,
         return_latents: bool = False,
     ) -> Any:
-        """Forward pass: Prelude (2) -> Core (4 x n_loops) -> ln_f -> Coda (2) -> ln_f -> lm_head."""
+        """Forward pass: Prelude (2) -> Core (4 x n_loops) -> ln_f -> Coda (2) -> ln_f -> lm_head.
+
+        kv_mode options:
+          - "per_loop": exact per-loop KV slot ("core", r, i) for every r (HuginnDynamicCache 'full').
+          - "last_loop": reads shared ("core", 0, i) on every loop r, commits only on r == loops - 1.
+          - "compress_anchor" / "compress_anchor4" / "compress_anchor:<K>": exact per-loop for
+            r < anchor_loops (default 8, or 4 for compress_anchor4), shared read+commit on
+            ("core", anchor_loops, i) thereafter.
+        """
         run_npu = self.use_npu if use_npu is None else use_npu
         active_hooks = None if (self.fast_mode and hooks is None) else hooks
         loops = self.mean_recurrence if n_loops is None else int(n_loops)
@@ -335,21 +346,36 @@ class HuginnNPURunner:
 
         for i in range(self.n_prelude):
             e = self._run_sandwich_block(
-                e, f"transformer.prelude.{i}", freqs_cis, ("prelude", 0, i), kv_cache, run_npu
+                e, f"transformer.prelude.{i}", freqs_cis, ("prelude", 0, i), kv_cache, run_npu, commit_kv=True
             )
             if active_hooks is not None:
                 e = active_hooks.emit(SliceSite("prelude", i, 0, "resid_post"), e.to(torch.bfloat16)).float()
 
         # 2. Recurrent Core (4 SandwichBlocks x loops) with adapter([x, e]) state injection
+        if kv_mode == "compress_anchor4":
+            anc_k = 4
+        elif kv_mode.startswith("compress_anchor:"):
+            anc_k = int(kv_mode.split(":", 1)[1])
+        else:
+            anc_k = int(anchor_loops)
+
         x = self.initialize_state(e, init_scale=init_scale, generator=generator) if input_states is None else input_states.clone().float()
         for r in range(loops):
             x = self._linear("transformer.adapter.weight", torch.cat([x, e], dim=-1), use_npu=run_npu)
-            kv_r = r if kv_mode == "per_loop" else 0
-            # In compact 'last_loop' mode, overwrite the shared 4 core slots only on the last loop
-            use_kv = kv_cache if (kv_mode == "per_loop" or r == loops - 1) else None
+            if kv_mode == "per_loop":
+                kv_r, commit_kv = r, True
+            elif kv_mode == "last_loop":
+                kv_r, commit_kv = 0, (r == loops - 1)
+            elif kv_mode in ("compress_anchor", "compress_anchor8", "compress_anchor4") or kv_mode.startswith("compress_anchor:"):
+                if r < anc_k:
+                    kv_r, commit_kv = r, True
+                else:
+                    kv_r, commit_kv = anc_k, (r == loops - 1)
+            else:
+                raise ValueError(f"Unsupported kv_mode={kv_mode!r}; expected per_loop, last_loop, or compress_anchor")
             for i in range(self.n_core):
                 x = self._run_sandwich_block(
-                    x, f"transformer.core_block.{i}", freqs_cis, ("core", kv_r, i), use_kv, run_npu
+                    x, f"transformer.core_block.{i}", freqs_cis, ("core", kv_r, i), kv_cache, run_npu, commit_kv=commit_kv
                 )
                 if active_hooks is not None:
                     x = active_hooks.emit(SliceSite("core", i, r, "resid_post"), x.to(torch.bfloat16)).float()
@@ -383,6 +409,7 @@ class HuginnNPURunner:
         n_loops: int = 32,
         eos_token_ids: Optional[set[int]] = None,
         kv_mode: str = "per_loop",
+        anchor_loops: int = 8,
         init_scale: float = 1.0,
         seed: int = 42,
         return_stats: bool = False,
@@ -398,7 +425,14 @@ class HuginnNPURunner:
         st0 = self.backend.stats() if (self.use_npu and self.backend is not None) else None
         t0 = time.perf_counter()
         logits = self.forward(
-            input_ids, n_loops=n_loops, kv_cache=kv, pos_offset=0, kv_mode=kv_mode, init_scale=init_scale, generator=gen
+            input_ids,
+            n_loops=n_loops,
+            kv_cache=kv,
+            pos_offset=0,
+            kv_mode=kv_mode,
+            anchor_loops=anchor_loops,
+            init_scale=init_scale,
+            generator=gen,
         )
         prefill_s = time.perf_counter() - t0
 
@@ -415,7 +449,14 @@ class HuginnNPURunner:
                 break
             tok_t = torch.tensor([[next_tok]], dtype=torch.long)
             logits = self.forward(
-                tok_t, n_loops=n_loops, kv_cache=kv, pos_offset=pos, kv_mode=kv_mode, init_scale=init_scale, generator=gen
+                tok_t,
+                n_loops=n_loops,
+                kv_cache=kv,
+                pos_offset=pos,
+                kv_mode=kv_mode,
+                anchor_loops=anchor_loops,
+                init_scale=init_scale,
+                generator=gen,
             )
             next_tok = int(logits[0, -1].argmax().item())
             pos += 1

@@ -352,5 +352,70 @@ def test_huginn_math_and_specs() -> None:
     chat = format_huginn_chat("Hi")
     assert "<|begin_header|>Huginn<|end_header|>" in chat
 
+    # Verify commit_kv=False reads shared KV cache on earlier loops without mutating length,
+    # and compress_anchor keeps exact slots 0..anchor-1 plus 1 shared slot for r >= anchor.
+    from npu_deli.huginn_runner import HuginnNPURunner
+
+    class _TinyStore:
+        def __init__(self, d: int = 16, inter: int = 32, vocab: int = 32) -> None:
+            torch.manual_seed(0)
+            self._w = {
+                "emb": torch.randn(vocab, d) * 0.1,
+                "transformer.adapter.weight": torch.randn(d, 2 * d) * 0.05,
+                "lm_head.weight": torch.randn(vocab, d) * 0.05,
+            }
+            self.scalars = {"transformer.ln_f.weight": torch.ones(d)}
+            for stage, cnt in (("prelude", 1), ("core_block", 1), ("coda", 1)):
+                for i in range(cnt):
+                    p = f"transformer.{stage}.{i}"
+                    self._w[f"{p}.attn.Wqkv.weight"] = torch.randn(3 * d, d) * 0.05
+                    self._w[f"{p}.attn.proj.weight"] = torch.randn(d, d) * 0.05
+                    self._w[f"{p}.mlp.gate_proj.weight"] = torch.randn(inter, d) * 0.05
+                    self._w[f"{p}.mlp.up_proj.weight"] = torch.randn(inter, d) * 0.05
+                    self._w[f"{p}.mlp.proj.weight"] = torch.randn(d, inter) * 0.05
+                    for n in range(1, 5):
+                        self.scalars[f"{p}.norm_{n}.weight"] = torch.ones(d)
+                    self.scalars[f"{p}.attn.qk_bias"] = torch.zeros(2, 1, 2, d // 2)
+            self._use_rtm2 = False
+
+        def embed(self, ids: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.embedding(ids, self._w["emb"])
+
+        def dequant_q4_1_cpu(self, name: str) -> torch.Tensor:
+            return self._w[name]
+
+    r = object.__new__(HuginnNPURunner)
+    r.hidden_size, r.num_heads, r.num_kv_heads, r.head_dim, r.kv_groups = 16, 2, 2, 8, 1
+    r.intermediate_size, r.n_prelude, r.n_core, r.n_coda = 32, 1, 1, 1
+    r.mean_recurrence, r.vocab_size, r.norm_eps, r.rope_base = 6, 32, 1e-6, 50000.0
+    r.qk_bias_enabled, r.block_size, r.embed_scale, r.init_std = True, 64, 4.0, 0.05
+    r.use_npu, r.fast_mode, r.backend, r._owns_backend, r.stream_layers = False, False, None, False, False
+    r.store = _TinyStore()
+    r._scalars_f32 = {k: v.float().contiguous() for k, v in r.store.scalars.items()}
+    r._freqs_cis = precompute_huginn_freqs_cis(8, 64, 50000.0)
+
+    # 1. last_loop: 1 shared core slot, length grows 4 -> 5 on decode, AND early loops actually read it!
+    kv_last: dict = {}
+    ids_p = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    ids_d = torch.tensor([[5]], dtype=torch.long)
+    _ = r.forward(ids_p, n_loops=6, kv_cache=kv_last, pos_offset=0, kv_mode="last_loop", init_scale=0.0, use_npu=False)
+    core_keys_last = [k for k in kv_last if k[0] == "core"]
+    assert core_keys_last == [("core", 0, 0)] and kv_last[("core", 0, 0)][0].shape[2] == 4
+    # Mutate cached K/V in ("core", 0, 0) and confirm r=0..4 decode output actually depends on it!
+    kv_last_mod = {k: (v[0].clone(), v[1].clone()) for k, v in kv_last.items()}
+    kv_last_mod[("core", 0, 0)] = (kv_last[("core", 0, 0)][0] * 0.0 + 3.0, kv_last[("core", 0, 0)][1] * 0.0 - 2.0)
+    out_orig = r.forward(ids_d, n_loops=6, kv_cache=kv_last, pos_offset=4, kv_mode="last_loop", init_scale=0.0, use_npu=False)
+    out_mod = r.forward(ids_d, n_loops=6, kv_cache=kv_last_mod, pos_offset=4, kv_mode="last_loop", init_scale=0.0, use_npu=False)
+    assert kv_last[("core", 0, 0)][0].shape[2] == 5
+    assert (out_orig - out_mod).abs().max().item() > 1e-3
+
+    # 2. compress_anchor4 with n_loops=6: exact slots 0,1,2,3 + 1 shared slot 4, all len=5 after decode
+    kv_anc: dict = {}
+    _ = r.forward(ids_p, n_loops=6, kv_cache=kv_anc, pos_offset=0, kv_mode="compress_anchor4", init_scale=0.0, use_npu=False)
+    _ = r.forward(ids_d, n_loops=6, kv_cache=kv_anc, pos_offset=4, kv_mode="compress_anchor4", init_scale=0.0, use_npu=False)
+    core_keys_anc = sorted(k for k in kv_anc if k[0] == "core")
+    assert core_keys_anc == [("core", j, 0) for j in range(5)]
+    assert all(kv_anc[k][0].shape[2] == 5 for k in core_keys_anc)
+
 
 

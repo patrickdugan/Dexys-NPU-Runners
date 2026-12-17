@@ -665,7 +665,7 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18340)
     ap.add_argument("--loops", type=int, default=None, help="Recurrent loops (default: 4 for Basil, 2 for Dory/Nanbeige)")
-    ap.add_argument("--kv-mode", choices=["per_loop", "last_loop"], default="last_loop")
+    ap.add_argument("--kv-mode", choices=["per_loop", "last_loop", "compress_anchor", "compress_anchor4"], default="last_loop")
     ap.add_argument("--basil-mode", choices=sorted(BASIL_DECODE_PRESETS.keys()), default="gated_of")
     ap.add_argument("--mode", choices=["fast", "mechinterp"], default="fast", help="fast: low-CPU non-mechinterp pure NPU+RAM mode; mechinterp: full deli-slice hooks")
     ap.add_argument("--think", action="store_true")
