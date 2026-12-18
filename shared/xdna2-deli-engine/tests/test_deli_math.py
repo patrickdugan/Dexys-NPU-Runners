@@ -409,13 +409,15 @@ def test_huginn_math_and_specs() -> None:
     assert kv_last[("core", 0, 0)][0].shape[2] == 5
     assert (out_orig - out_mod).abs().max().item() > 1e-3
 
-    # 2. compress_anchor4 with n_loops=6: exact slots 0,1,2,3 + 1 shared slot 4, all len=5 after decode
-    kv_anc: dict = {}
-    _ = r.forward(ids_p, n_loops=6, kv_cache=kv_anc, pos_offset=0, kv_mode="compress_anchor4", init_scale=0.0, use_npu=False)
-    _ = r.forward(ids_d, n_loops=6, kv_cache=kv_anc, pos_offset=4, kv_mode="compress_anchor4", init_scale=0.0, use_npu=False)
-    core_keys_anc = sorted(k for k in kv_anc if k[0] == "core")
-    assert core_keys_anc == [("core", j, 0) for j in range(5)]
-    assert all(kv_anc[k][0].shape[2] == 5 for k in core_keys_anc)
+    # 2. compress_anchor_4 and compress_anchor_8 aliases with n_loops=10:
+    #    exact slots 0..K-1 + 1 shared slot K, all len=5 after decode
+    for mode, expected_k in (("compress_anchor4", 4), ("compress_anchor_4", 4), ("compress_anchor_8", 8)):
+        kv_anc: dict = {}
+        _ = r.forward(ids_p, n_loops=10, kv_cache=kv_anc, pos_offset=0, kv_mode=mode, init_scale=0.0, use_npu=False)
+        _ = r.forward(ids_d, n_loops=10, kv_cache=kv_anc, pos_offset=4, kv_mode=mode, init_scale=0.0, use_npu=False)
+        core_keys_anc = sorted(k for k in kv_anc if k[0] == "core")
+        assert core_keys_anc == [("core", j, 0) for j in range(expected_k + 1)]
+        assert all(kv_anc[k][0].shape[2] == 5 for k in core_keys_anc)
 
 
 

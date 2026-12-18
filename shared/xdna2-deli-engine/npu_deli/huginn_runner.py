@@ -326,8 +326,9 @@ class HuginnNPURunner:
         kv_mode options:
           - "per_loop": exact per-loop KV slot ("core", r, i) for every r (HuginnDynamicCache 'full').
           - "last_loop": reads shared ("core", 0, i) on every loop r, commits only on r == loops - 1.
-          - "compress_anchor" / "compress_anchor4" / "compress_anchor:<K>": exact per-loop for
-            r < anchor_loops (default 8, or 4 for compress_anchor4), shared read+commit on
+          - "compress_anchor" / "compress_anchor_4" / "compress_anchor_8" / "compress_anchor4" /
+            "compress_anchor8" / "compress_anchor:<K>" / "compress_anchor_<K>": exact per-loop for
+            r < anchor_loops (default 8, or K for explicit suffix), shared read+commit on
             ("core", anchor_loops, i) thereafter.
         """
         run_npu = self.use_npu if use_npu is None else use_npu
@@ -352,12 +353,19 @@ class HuginnNPURunner:
                 e = active_hooks.emit(SliceSite("prelude", i, 0, "resid_post"), e.to(torch.bfloat16)).float()
 
         # 2. Recurrent Core (4 SandwichBlocks x loops) with adapter([x, e]) state injection
-        if kv_mode == "compress_anchor4":
-            anc_k = 4
+        is_compress_anchor = False
+        anc_k = int(anchor_loops)
+        if kv_mode == "compress_anchor":
+            is_compress_anchor = True
         elif kv_mode.startswith("compress_anchor:"):
+            is_compress_anchor = True
             anc_k = int(kv_mode.split(":", 1)[1])
-        else:
-            anc_k = int(anchor_loops)
+        elif kv_mode.startswith("compress_anchor_") and kv_mode[len("compress_anchor_"):].isdigit():
+            is_compress_anchor = True
+            anc_k = int(kv_mode[len("compress_anchor_"):])
+        elif kv_mode.startswith("compress_anchor") and kv_mode[len("compress_anchor"):].isdigit():
+            is_compress_anchor = True
+            anc_k = int(kv_mode[len("compress_anchor"):])
 
         x = self.initialize_state(e, init_scale=init_scale, generator=generator) if input_states is None else input_states.clone().float()
         for r in range(loops):
@@ -366,13 +374,13 @@ class HuginnNPURunner:
                 kv_r, commit_kv = r, True
             elif kv_mode == "last_loop":
                 kv_r, commit_kv = 0, (r == loops - 1)
-            elif kv_mode in ("compress_anchor", "compress_anchor8", "compress_anchor4") or kv_mode.startswith("compress_anchor:"):
+            elif is_compress_anchor:
                 if r < anc_k:
                     kv_r, commit_kv = r, True
                 else:
                     kv_r, commit_kv = anc_k, (r == loops - 1)
             else:
-                raise ValueError(f"Unsupported kv_mode={kv_mode!r}; expected per_loop, last_loop, or compress_anchor")
+                raise ValueError(f"Unsupported kv_mode={kv_mode!r}; expected per_loop, last_loop, or compress_anchor[_<K>]")
             for i in range(self.n_core):
                 x = self._run_sandwich_block(
                     x, f"transformer.core_block.{i}", freqs_cis, ("core", kv_r, i), kv_cache, run_npu, commit_kv=commit_kv
