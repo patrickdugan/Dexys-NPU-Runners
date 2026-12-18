@@ -236,6 +236,34 @@ MODEL_SPECS = {
             "special_tokens_map.json",
         ],
     },
+    "aleph-1b": {
+        "repo_id": "AlephFunk/aleph-10b-stage-100m-checkpoints",
+        "dir_name": "aleph-a-1b-npu",
+        "arch": "aleph",
+        "format": "aleph_v2_pt",
+        "weights_subdir": "runs/dg_cuda_overnight_01_prime_v012/shard_104/v2_step_43144_dea91a630487",
+        "tokenizer_repo": "HuggingFaceTB/SmolLM2-135M",
+        "tokenizer_rev": "93efa2f097d58c2a74874c7e644dbc9b0cee75a2",
+        "meta_files": [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+        ],
+    },
+    "aleph-a-1b": {
+        "repo_id": "AlephFunk/aleph-10b-stage-100m-checkpoints",
+        "dir_name": "aleph-a-1b-npu",
+        "arch": "aleph",
+        "format": "aleph_v2_pt",
+        "weights_subdir": "runs/dg_cuda_overnight_01_prime_v012/shard_104/v2_step_43144_dea91a630487",
+        "tokenizer_repo": "HuggingFaceTB/SmolLM2-135M",
+        "tokenizer_rev": "93efa2f097d58c2a74874c7e644dbc9b0cee75a2",
+        "meta_files": [
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+        ],
+    },
 }
 
 
@@ -468,6 +496,244 @@ def _gather_chunks(futs: List[concurrent.futures.Future], expected_bytes: int) -
     return bytes(out)
 
 
+def _find_zip_entry_range_remote(cdn_url: str, file_size: int, target_suffix: str = "/data/0") -> Tuple[int, int]:
+    """Locate an uncompressed ZIP member's exact [start, end] byte range via 2 tiny HTTP Range calls."""
+    tail_len = min(file_size, 8192)
+    tail = _http_get_chunk(cdn_url, (file_size - tail_len, file_size - 1))
+    eocd = tail.rfind(b"PK\x05\x06")
+    if eocd < 0:
+        raise RuntimeError("ZIP EOCD signature not found")
+    cd_size, cd_off = struct.unpack_from("<II", tail, eocd + 12)
+    if cd_off >= file_size - tail_len:
+        cd = tail[cd_off - (file_size - tail_len) : cd_off - (file_size - tail_len) + cd_size]
+    else:
+        cd = _http_get_chunk(cdn_url, (cd_off, cd_off + cd_size - 1))
+    pos = 0
+    while pos + 46 <= len(cd):
+        if cd[pos : pos + 4] != b"PK\x01\x02":
+            break
+        comp_method = struct.unpack_from("<H", cd, pos + 10)[0]
+        comp_size, uncomp_size, fn_len, ex_len, cm_len = struct.unpack_from("<IIHHH", cd, pos + 20)
+        lh_off = struct.unpack_from("<I", cd, pos + 42)[0]
+        fname = cd[pos + 46 : pos + 46 + fn_len].decode("utf-8", errors="ignore")
+        if fname.endswith(target_suffix):
+            if comp_method != 0:
+                raise RuntimeError(f"Expected uncompressed ZIP_STORED for {fname}, got method={comp_method}")
+            lh = _http_get_chunk(cdn_url, (lh_off, lh_off + 29))
+            l_fn, l_ex = struct.unpack_from("<HH", lh, 26)
+            data_start = lh_off + 30 + l_fn + l_ex
+            return data_start, data_start + uncomp_size - 1
+        pos += 46 + fn_len + ex_len + cm_len
+    raise RuntimeError(f"ZIP entry ending with {target_suffix!r} not found")
+
+
+def _convert_aleph_v2(
+    model_key: str,
+    spec: dict,
+    out_dir: Path,
+    force: bool = False,
+    local_dir: Path | None = None,
+) -> Path:
+    """Stream-convert Data Goblin Aleph-A-1B v2 checkpoint (p0000.pt..p0127.pt) -> compact Q4_1/Q8_0.
+
+    Uses HTTP Range ZIP central directory parsing so ONLY FP32 `weight` (archive/data/0) is downloaded,
+    skipping optimizer moments `m`/`v` (~2.1x less network traffic, ~0.75 GB on disk).
+    """
+    import zipfile
+
+    repo_id = spec["repo_id"]
+    subdir = spec.get("weights_subdir", "")
+    local_root = Path(local_dir).expanduser().resolve() if local_dir is not None else None
+    hf_token = None if local_root is not None else _load_optional_hf_token()
+    session = None if local_root is not None else _make_session(hf_token)
+    auth_hdr = {"Authorization": f"Bearer {hf_token}"} if hf_token else None
+
+    # 1. Fetch frozen SmolLM2 tokenizer
+    tok_repo = spec.get("tokenizer_repo", "HuggingFaceTB/SmolLM2-135M")
+    tok_rev = spec.get("tokenizer_rev", "93efa2f097d58c2a74874c7e644dbc9b0cee75a2")
+    tok_base = f"https://huggingface.co/{tok_repo}/resolve/{tok_rev}"
+    print(f"[{model_key}] Downloading SmolLM2 tokenizer files from {tok_repo}@{tok_rev[:8]}...", flush=True)
+    for fn in spec["meta_files"]:
+        dst = out_dir / fn
+        if dst.exists() and dst.stat().st_size > 0 and not force:
+            continue
+        if local_root is not None and (local_root / fn).exists():
+            dst.write_bytes((local_root / fn).read_bytes())
+        else:
+            try:
+                data = _http_get_chunk(f"{tok_base}/{fn}")
+                dst.write_bytes(data)
+                print(f"  saved {fn} ({len(data)/1024:.1f} KB)", flush=True)
+            except Exception as e:
+                print(f"  optional {fn} skipped: {e}", flush=True)
+
+    # 2. Load Aleph v2 manifest.json
+    base_url = f"https://huggingface.co/{repo_id}/resolve/main" + (f"/{subdir}" if subdir else "")
+    if local_root is not None:
+        v2_man = json.loads((local_root / "manifest.json").read_text(encoding="utf-8"))
+    else:
+        v2_man = json.loads(_http_get_chunk(f"{base_url}/manifest.json", headers_extra=auth_hdr).decode("utf-8"))
+
+    params = v2_man["parameters"]
+    # Infer geometry directly from manifest parameter shapes
+    embed_shape = next(p["shape"] for p in params if p["name"] == "embed.weight")
+    vocab_size, width = int(embed_shape[0]), int(embed_shape[1])
+    q_shape = next(p["shape"] for p in params if p["name"] == "blocks.0.q.weight")
+    kp_shape = next(p["shape"] for p in params if p["name"] == "blocks.0.kp.weight")
+    shell_ff = int(next(p["shape"][0] for p in params if p["name"] == "blocks.0.up.weight"))
+    core_ff = int(next(p["shape"][0] for p in params if p["name"] == "blocks.1.up.weight"))
+    n_blocks = max(int(p["name"].split(".")[1]) for p in params if p["name"].startswith("blocks.")) + 1
+    head_dim = 128
+    query_heads = width // head_dim
+    kv_heads = int(kp_shape[0]) // head_dim
+
+    aleph_cfg = {
+        "model_type": "aleph_looped",
+        "architectures": ["AlephForCausalLM"],
+        "vocab_size": vocab_size,
+        "hidden_size": width,
+        "num_attention_heads": query_heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
+        "num_physical_blocks": n_blocks,
+        "shell_and_answer_ff": shell_ff,
+        "core_ff": core_ff,
+        "core_passes": 2,
+        "answer_passes": 1,
+        "rope_base": 10000.0,
+        "max_position_embeddings": 2048,
+        "tie_word_embeddings": True,
+        "source_step": v2_man.get("clocks", {}).get("global_step"),
+        "source_positions": v2_man.get("absolute_positions"),
+    }
+    (out_dir / "config.json").write_text(json.dumps(aleph_cfg, indent=2) + "\n", encoding="utf-8")
+
+    weights_bin_path = out_dir / "weights_q4_1.bin"
+    embed_q_path = out_dir / "embed_q8_0.bin"
+    embed_s_path = out_dir / "embed_q8_0_scales.bin"
+    scalars_path = out_dir / "scalars.pt"
+
+    q4_meta: Dict[str, dict] = {}
+    scalars: Dict[str, torch.Tensor] = {}
+    embed_meta: dict = {}
+    rel_l2_list: List[float] = []
+    bin_offset = 0
+    total_streamed_bytes = 0
+    t_start = time.perf_counter()
+
+    def _pack_q4_matrix(sub_name: str, t_mat: torch.Tensor, f_bin) -> None:
+        nonlocal bin_offset
+        N_orig, K_orig = int(t_mat.shape[0]), int(t_mat.shape[1])
+        N_pad = ((N_orig + 127) // 128) * 128
+        K_pad = ((K_orig + 511) // 512) * 512
+        if N_pad != N_orig or K_pad != K_orig:
+            t_pad = torch.zeros((N_pad, K_pad), dtype=t_mat.dtype)
+            t_pad[:N_orig, :K_orig] = t_mat
+            t_mat = t_pad
+        blocks, rel = pack_q4_1_nx(t_mat)
+        reordered = reorder_q4_1_for_dequant(blocks, vertical_blocks=2, interleave_bytes=0)
+        f_bin.write(reordered.tobytes())
+        entry_m: dict = {
+            "shape": [N_pad, K_pad],
+            "offset": bin_offset,
+            "nbytes": int(reordered.nbytes),
+            "rel_l2": round(rel, 6),
+        }
+        if N_pad != N_orig or K_pad != K_orig:
+            entry_m["orig_shape"] = [N_orig, K_orig]
+        q4_meta[sub_name] = entry_m
+        bin_offset += int(reordered.nbytes)
+        rel_l2_list.append(rel)
+
+    print(f"[{model_key}] Streaming FP32 weights only (skipping optimizer moments) for {len(params)} shards...", flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool, open(weights_bin_path, "wb") as f_bin:
+        for idx, p in enumerate(params, 1):
+            pname = p["name"]
+            shape = [int(x) for x in p["shape"]]
+            nbytes_w = int(np.prod(shape)) * 4
+            if local_root is not None:
+                with zipfile.ZipFile(local_root / p["file"], "r") as zf:
+                    member = next(n for n in zf.namelist() if n.endswith("/data/0"))
+                    raw = zf.read(member)
+            else:
+                assert session is not None
+                cdn_url = _resolve_cdn_url(session, f"{base_url}/{p['file']}")
+                b0, b1 = _find_zip_entry_range_remote(cdn_url, int(p["bytes"]), "/data/0")
+                assert (b1 - b0 + 1) == nbytes_w, f"Size mismatch for {pname}: {b1-b0+1} vs {nbytes_w}"
+                futs = _submit_tensor_chunks(pool, cdn_url, b0, b1, chunk_bytes=8 * 1024 * 1024)
+                raw = _gather_chunks(futs, nbytes_w)
+
+            total_streamed_bytes += len(raw)
+            t = torch.from_numpy(np.frombuffer(raw, dtype=np.float32).copy()).reshape(shape)
+            del raw
+
+            if pname == "embed.weight":
+                q_arr, s_arr, rel_e = _pack_embed_q8_0(t, group_size=32)
+                embed_q_path.write_bytes(q_arr.tobytes())
+                embed_s_path.write_bytes(s_arr.tobytes())
+                embed_meta = {
+                    "shape": shape,
+                    "group_size": 32,
+                    "q_bytes": q_arr.nbytes,
+                    "s_bytes": s_arr.nbytes,
+                    "rel_l2": round(rel_e, 6),
+                }
+                # Also pack tied lm_head.weight to Q4_1 for native on-NPU logit projection!
+                _pack_q4_matrix("lm_head.weight", t, f_bin)
+                elapsed = time.perf_counter() - t_start
+                print(
+                    f"  [{idx:3d}/{len(params)}] embed.weight {shape} -> Q8_0 (rel={rel_e:.5f}) + tied lm_head Q4_1 "
+                    f"[{total_streamed_bytes/1e9:.2f} GB @ {(total_streamed_bytes/1e6)/max(elapsed,1e-6):.1f} MB/s]",
+                    flush=True,
+                )
+            elif t.ndim == 2:
+                _pack_q4_matrix(pname, t, f_bin)
+                if idx % 15 == 0 or idx == len(params):
+                    f_bin.flush()
+                    elapsed = time.perf_counter() - t_start
+                    print(
+                        f"  [{idx:3d}/{len(params)}] {pname} {shape} -> Q4_1 (rel={rel_l2_list[-1]:.4f}) "
+                        f"[{total_streamed_bytes/1e9:.2f} GB @ {(total_streamed_bytes/1e6)/max(elapsed,1e-6):.1f} MB/s]",
+                        flush=True,
+                    )
+            else:
+                scalars[pname] = t.to(torch.float32).contiguous()
+
+    torch.save(scalars, scalars_path)
+    elapsed = time.perf_counter() - t_start
+    total_disk = (
+        weights_bin_path.stat().st_size
+        + embed_q_path.stat().st_size
+        + embed_s_path.stat().st_size
+        + scalars_path.stat().st_size
+    )
+    manifest = {
+        "model_key": model_key,
+        "arch": "aleph",
+        "repo_id": repo_id,
+        "format": "xdna2_deli_q4_1_v1",
+        "quant_stats": {
+            "num_q4_matrices": len(q4_meta),
+            "mean_rel_l2": round(float(np.mean(rel_l2_list)), 6),
+            "max_rel_l2": round(float(np.max(rel_l2_list)), 6),
+            "weights_q4_1_bytes": bin_offset,
+            "total_disk_bytes": total_disk,
+            "streamed_weight_bytes": total_streamed_bytes,
+            "conversion_seconds": round(elapsed, 2),
+        },
+        "embed_q8_0": embed_meta,
+        "scalars_keys": sorted(scalars.keys()),
+        "q4_matrices": q4_meta,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(
+        f"[{model_key}] DONE in {elapsed:.1f}s! Disk={total_disk/1e9:.2f} GB "
+        f"(vs {total_streamed_bytes/1e9:.2f} GB FP32 weights), mean Q4_1 rel_l2={manifest['quant_stats']['mean_rel_l2']:.5f}",
+        flush=True,
+    )
+    return out_dir
+
+
 def convert_model(
     model_key: str,
     out_dir: Path | None = None,
@@ -484,6 +750,9 @@ def convert_model(
     if manifest_path.exists() and not force:
         print(f"[{model_key}] Already converted at {out_dir} (use --force to reconvert)", flush=True)
         return out_dir
+
+    if spec.get("format") == "aleph_v2_pt":
+        return _convert_aleph_v2(model_key, spec, out_dir, force=force, local_dir=local_dir)
 
     local_root = Path(local_dir).expanduser().resolve() if local_dir is not None else None
     hf_token = None if local_root is not None else _load_optional_hf_token()

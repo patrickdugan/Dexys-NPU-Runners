@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from transformers import AutoTokenizer
 
+from npu_deli.aleph_runner import AlephNPURunner
 from npu_deli.basil_runner import BASIL_DECODE_PRESETS, BasilNPURunner
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS
 from npu_deli.dory_runner import DoryNPURunner
@@ -190,6 +191,9 @@ class NpuChatEngine:
         elif self.arch == "huginn":
             self.tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_dir or model_dir))
             self.runner = HuginnNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
+        elif self.arch == "aleph":
+            self.tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_dir or model_dir))
+            self.runner = AlephNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
         elif self.arch == "nanbeige":
             tok_src = tokenizer_dir or (model_dir if model_dir.is_dir() else MODEL_SPECS[model_key]["repo_id"])
             self.tokenizer = AutoTokenizer.from_pretrained(str(tok_src))
@@ -315,7 +319,7 @@ class NpuChatEngine:
                     on_progress()
                 chunk_ids = prompt_ids[start : start + chunk_sz]
                 ids_t = torch.tensor([chunk_ids], dtype=torch.long)
-                if isinstance(self.runner, (DoryNPURunner, HuginnNPURunner)):
+                if isinstance(self.runner, (DoryNPURunner, HuginnNPURunner, AlephNPURunner)):
                     logits = self.runner.forward(
                         ids_t, n_loops=self.n_loops, kv_cache=kv, pos_offset=start, kv_mode=self.kv_mode
                     )
@@ -363,7 +367,7 @@ class NpuChatEngine:
                 if step + 1 >= max_new:
                     break
                 tok_t = torch.tensor([[next_tok]], dtype=torch.long)
-                if isinstance(self.runner, (DoryNPURunner, HuginnNPURunner)):
+                if isinstance(self.runner, (DoryNPURunner, HuginnNPURunner, AlephNPURunner)):
                     logits = self.runner.forward(
                         tok_t, n_loops=self.n_loops, kv_cache=kv, pos_offset=pos, kv_mode=self.kv_mode
                     )

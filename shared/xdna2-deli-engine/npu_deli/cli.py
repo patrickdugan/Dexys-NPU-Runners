@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer
 
+from npu_deli.aleph_runner import AlephNPURunner
 from npu_deli.basil_runner import BASIL_BATCHED_MODES, BASIL_DECODE_PRESETS, BasilNPURunner
 from npu_deli.bpd_deli_experiments import run_full_bpd_npu_suite
 from npu_deli.converter import DEFAULT_MODELS_ROOT, MODEL_SPECS, convert_model
@@ -33,6 +34,8 @@ def _load_runner(model_key: str, model_dir: Path, use_npu: bool = True, fast_mod
         return backend, DoryNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
     if arch == "huginn":
         return backend, HuginnNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
+    if arch == "aleph":
+        return backend, AlephNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
     if arch == "nanbeige":
         return backend, NanbeigeNPURunner(model_dir, backend=backend, use_npu=use_npu, fast_mode=fast_mode)
     if arch == "basil":
@@ -159,7 +162,7 @@ def main() -> None:
                 eos_ids = {tok.eos_token_id} if tok.eos_token_id is not None else set()
                 loops = args.loops if args.loops is not None else (32 if isinstance(runner, HuginnNPURunner) else 2)
                 t0 = time.perf_counter()
-                if isinstance(runner, (DoryNPURunner, HuginnNPURunner)):
+                if isinstance(runner, (DoryNPURunner, HuginnNPURunner, AlephNPURunner)):
                     out_ids = runner.generate_greedy(ids, max_new_tokens=args.max_tokens, n_loops=loops, eos_token_ids=eos_ids, kv_mode=args.kv_mode)
                 else:
                     out_ids = runner.generate_greedy(ids, max_new_tokens=args.max_tokens, n_loops=loops, eos_token_ids=eos_ids)

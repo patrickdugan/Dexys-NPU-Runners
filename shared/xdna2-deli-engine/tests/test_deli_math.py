@@ -418,4 +418,22 @@ def test_huginn_math_and_specs() -> None:
     assert all(kv_anc[k][0].shape[2] == 5 for k in core_keys_anc)
 
 
+def test_aleph_math_and_specs() -> None:
+    from npu_deli.aleph_runner import aleph_schedule, apply_aleph_rotary
+    from npu_deli.converter import MODEL_SPECS
+
+    assert "aleph-1b" in MODEL_SPECS and "aleph-a-1b" in MODEL_SPECS
+    sched = aleph_schedule(2, 1)
+    assert len(sched) == 24
+    assert sched == [0, *range(1, 11), *range(1, 11), 11, 12, 13]
+    assert len(aleph_schedule(3, 2)) == 36
+
+    x = torch.randn(1, 16, 8, 128)
+    pos = torch.arange(8).unsqueeze(0)
+    xr = apply_aleph_rotary(x, pos, rope_base=10000.0)
+    assert xr.shape == x.shape
+    assert torch.allclose(xr.norm(dim=-1), x.norm(dim=-1), atol=1e-5)
+
+
+
 
