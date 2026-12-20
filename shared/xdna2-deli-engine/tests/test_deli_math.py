@@ -435,5 +435,31 @@ def test_aleph_math_and_specs() -> None:
     assert torch.allclose(xr.norm(dim=-1), x.norm(dim=-1), atol=1e-5)
 
 
+def test_hrm_text_math_and_specs() -> None:
+    from npu_deli.converter import MODEL_SPECS
+    from npu_deli.hrm_text_runner import apply_hrm_rotary, build_prefix_lm_mask, format_hrm_prompt
+
+    assert "hrm-text-1b" in MODEL_SPECS and "hrm-1b" in MODEL_SPECS
+    p = format_hrm_prompt("Hello", condition="synth,cot")
+    assert p == "<|im_start|><|quad_end|><|object_ref_end|>Hello<|im_end|>"
+
+    # PrefixLM mask: tokens 0..2 bidirectional (type=1), tokens 3..4 causal (type=0)
+    tti = torch.tensor([[1, 1, 1, 0, 0]], dtype=torch.long)
+    m = build_prefix_lm_mask(tti)
+    assert m.shape == (1, 1, 5, 5)
+    assert m[0, 0, :3, :3].all() and not m[0, 0, :3, 3:].any()
+    assert m[0, 0, 3, :4].all() and not m[0, 0, 3, 4].item()
+    assert m[0, 0, 4, :].all()
+
+    q = torch.randn(1, 12, 8, 128)
+    k = torch.randn(1, 12, 8, 128)
+    inv_f = 1.0 / (10000.0 ** (torch.arange(0, 128, 2, dtype=torch.float32) / 128))
+    emb = torch.cat((torch.outer(torch.arange(8.0), inv_f), torch.outer(torch.arange(8.0), inv_f)), dim=-1)
+    qr, kr = apply_hrm_rotary(q, k, emb.cos()[None, None], emb.sin()[None, None])
+    assert torch.allclose(qr.norm(dim=-1), q.norm(dim=-1), atol=1e-5)
+    assert torch.allclose(kr.norm(dim=-1), k.norm(dim=-1), atol=1e-5)
+
+
+
 
 

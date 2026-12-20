@@ -264,6 +264,26 @@ MODEL_SPECS = {
             "special_tokens_map.json",
         ],
     },
+    "hrm-text-1b": {
+        "repo_id": "sapientinc/HRM-Text-1B",
+        "dir_name": "hrm-text-1b-npu",
+        "arch": "hrm_text",
+        "meta_files": [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ],
+    },
+    "hrm-1b": {
+        "repo_id": "sapientinc/HRM-Text-1B",
+        "dir_name": "hrm-text-1b-npu",
+        "arch": "hrm_text",
+        "meta_files": [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ],
+    },
 }
 
 
@@ -916,6 +936,11 @@ def convert_model(
                 half = t.shape[0] // 2
                 _pack_and_write(canon.replace(".mlp.fc.weight", ".mlp.gate_proj.weight"), t[:half].contiguous())
                 _pack_and_write(canon.replace(".mlp.fc.weight", ".mlp.up_proj.weight"), t[half:].contiguous())
+            elif arch == "hrm_text" and canon.endswith(".mlp.gate_up_proj.weight"):
+                # Split fused SwiGLU gate_up_proj [2*I, D] into gate_proj + up_proj for native on-NPU SwiGLU (act_mode=3)
+                half = t.shape[0] // 2
+                _pack_and_write(canon.replace(".mlp.gate_up_proj.weight", ".mlp.gate_proj.weight"), t[:half].contiguous())
+                _pack_and_write(canon.replace(".mlp.gate_up_proj.weight", ".mlp.up_proj.weight"), t[half:].contiguous())
             else:
                 _pack_and_write(canon, t)
         else:

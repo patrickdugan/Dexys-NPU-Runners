@@ -1,0 +1,172 @@
+{
+  "hardware": "AMD Ryzen AI XDNA2 (Strix Point, aie2p, 32 cores)",
+  "model": "hrm-text-1b-npu",
+  "architecture": "Dual-timescale HRM (16L L + 16L H, default H=2 x L=3 -> 128 logical layers)",
+  "hidden_size": 1536,
+  "intermediate_size": 4096,
+  "num_layers_per_stack": 16,
+  "num_heads": 12,
+  "head_dim": 128,
+  "vocab_size": 65536,
+  "prefix_lm": true,
+  "stream_layers": false,
+  "has_rtm2": true,
+  "pmode": "turbo",
+  "load_s": 2.522,
+  "process_gpu_vram_before_mib": 0,
+  "shape_parity": [
+    {
+      "name": "L_gqkv_fused",
+      "shape": [
+        64,
+        1536,
+        6144
+      ],
+      "cos": 0.999909,
+      "ms": 1.72
+    },
+    {
+      "name": "L_o_proj",
+      "shape": [
+        64,
+        1536,
+        1536
+      ],
+      "cos": 0.99994,
+      "ms": 0.69
+    },
+    {
+      "name": "L_swiglu_fused",
+      "shape": [
+        64,
+        1536,
+        4096
+      ],
+      "cos": 0.999752,
+      "ms": 1.85
+    },
+    {
+      "name": "L_down_proj",
+      "shape": [
+        64,
+        4096,
+        1536
+      ],
+      "cos": 0.999945,
+      "ms": 1.32
+    },
+    {
+      "name": "H_gqkv_fused",
+      "shape": [
+        64,
+        1536,
+        6144
+      ],
+      "cos": 0.999911,
+      "ms": 1.42
+    },
+    {
+      "name": "H_swiglu_fused",
+      "shape": [
+        64,
+        1536,
+        4096
+      ],
+      "cos": 0.999757,
+      "ms": 1.37
+    },
+    {
+      "name": "lm_head",
+      "shape": [
+        64,
+        1536,
+        65536
+      ],
+      "cos": 0.999885,
+      "ms": 80.23
+    }
+  ],
+  "full_forward_parity": {
+    "h_cycles": 2,
+    "l_cycles": 3,
+    "executed_layers": 128,
+    "logit_cosine_npu_vs_cpu_q4_1": 0.999817,
+    "top1_npu": "The",
+    "top1_cpu": "The",
+    "top1_match": true,
+    "npu_s": 0.87,
+    "cpu_s": 59.584,
+    "speedup_vs_cpu": 68.48
+  },
+  "hook_audit": {
+    "captured_sites": 136,
+    "expected_sites": 136
+  },
+  "recurrence_sweep": [
+    {
+      "h_cycles": 1,
+      "l_cycles": 1,
+      "executed_layers": 32,
+      "prompt_tokens": 14,
+      "generated_tokens": 24,
+      "prefill_s": 0.321,
+      "prefill_tps": 43.56,
+      "decode_s": 6.327,
+      "decode_tps": 3.79,
+      "cpu_cores": 1.1,
+      "rss_gb": 1.9,
+      "npu_dispatches": 3096,
+      "process_gpu_vram_mib": 0,
+      "output": "The answer to why tthe sky is blue involves several key steps:\n1. **Falsehood True:"
+    },
+    {
+      "h_cycles": 1,
+      "l_cycles": 2,
+      "executed_layers": 48,
+      "prompt_tokens": 14,
+      "generated_tokens": 19,
+      "prefill_s": 0.406,
+      "prefill_tps": 34.51,
+      "decode_s": 7.443,
+      "decode_tps": 2.55,
+      "cpu_cores": 0.9,
+      "rss_gb": 1.91,
+      "npu_dispatches": 3860,
+      "process_gpu_vram_mib": 0,
+      "output": "The reason for the blue sky is that it contains more than just one_DIFF']"
+    },
+    {
+      "h_cycles": 2,
+      "l_cycles": 2,
+      "executed_layers": 96,
+      "prompt_tokens": 14,
+      "generated_tokens": 24,
+      "prefill_s": 0.737,
+      "prefill_tps": 18.99,
+      "decode_s": 15.77,
+      "decode_tps": 1.52,
+      "cpu_cores": 0.67,
+      "rss_gb": 1.93,
+      "npu_dispatches": 9240,
+      "process_gpu_vram_mib": 0,
+      "output": "The sky appears blue due to the scattering of sunlight by air molecules. When sunlight passes through th"
+    },
+    {
+      "h_cycles": 2,
+      "l_cycles": 3,
+      "executed_layers": 128,
+      "prompt_tokens": 14,
+      "generated_tokens": 24,
+      "prefill_s": 1.081,
+      "prefill_tps": 12.95,
+      "decode_s": 19.401,
+      "decode_tps": 1.24,
+      "cpu_cores": 0.71,
+      "rss_gb": 1.95,
+      "npu_dispatches": 12312,
+      "process_gpu_vram_mib": 0,
+      "output": "The sky appears blue due to the scattering of sunlight by air molecules. Shorter wavelengths of light (blue"
+    }
+  ],
+  "process_gpu_vram_after_mib": 0
+}
