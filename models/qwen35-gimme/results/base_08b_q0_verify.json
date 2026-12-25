@@ -1,0 +1,43 @@
+{
+  "model": "qwen-gimme-base-08b-npu",
+  "arm": "Q0",
+  "num_visits": 24,
+  "prompt_tokens": 40,
+  "parity": {
+    "cos_fp32_ref_vs_q4_cpu": 0.893683,
+    "cos_fp32_ref_vs_xdna2_npu": 0.872217,
+    "cos_q4_cpu_vs_xdna2_npu": 0.995834,
+    "cos_step1_fp32_ref_vs_q4_cpu": 0.973212,
+    "cos_step1_fp32_ref_vs_xdna2_npu": 0.972256,
+    "cos_step1_q4_cpu_vs_xdna2_npu": 0.999215,
+    "chunked_prefill_cache_max_abs_diff": 0.138987,
+    "single_step_decode_cache_max_abs_diff": 0.139044,
+    "ref_top1_id": 18,
+    "cpu_q4_top1_id": 19,
+    "npu_top1_id": 20,
+    "ref_step1_top1_id": 21,
+    "npu_step1_top1_id": 19,
+    "top1_match_step0": false,
+    "top1_match_step1": false
+  },
+  "math_sample": {
+    "prompt": "What is 17 * 23? Answer with the integer only.",
+    "output": "501",
+    "prefill_tps": 150.67,
+    "decode_tps": 10.53,
+    "generated_tokens": 3,
+    "npu_dispatches": 416
+  },
+  "bench_64tok": {
+    "prompt_tokens": 26,
+    "generated_tokens": 64,
+    "prefill_s": 0.244,
+    "prefill_tps": 106.59,
+    "decode_s": 6.529,
+    "decode_tps": 9.8,
+    "npu_dispatches": 6656,
+    "output_head": "Binary search runs in **O(log n)** time because it relies on the **binary representation** of the input array and the **divide-and-conquer** strategy.\n\nHere is the step-by-step logic:\n\n1.  **The Divid"
+  },
+  "total_npu_mm_calls": 7280,
+  "gpu_vram_mib": 0
+}

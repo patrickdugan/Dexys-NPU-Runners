@@ -31,6 +31,7 @@ from npu_deli.huginn_runner import HuginnNPURunner
 from npu_deli.nanbeige_runner import NanbeigeNPURunner
 from npu_deli.nemotron35_embed_runner import Nemotron35EmbedNPURunner
 from npu_deli.qwen3_embed_runner import Qwen3EmbeddingNPURunner
+from npu_deli.qwen35_gimme_runner import Qwen35GimmeNPURunner
 from npu_deli.xdna2_backend import Xdna2DeliBackend
 
 
@@ -215,6 +216,10 @@ class NpuChatEngine:
                 model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode
             )
             self.tokenizer = self.runner.preprocessor
+        elif self.arch == "qwen35_gimme":
+            self.tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_dir or model_dir))
+            self.runner = Qwen35GimmeNPURunner(model_dir, backend=self.backend, use_npu=True, fast_mode=fast_mode)
+            self.model_id = Path(model_dir).name
         else:
             raise ValueError(f"Unsupported model for HTTP server: {model_key}")
         print(f"[npu-server] Ready ({self.model_id}, mode={'fast' if fast_mode else 'mechinterp'}, loops={self.n_loops}, kv={kv_mode}) in {time.perf_counter()-t0:.2f}s!", flush=True)
@@ -289,6 +294,88 @@ class NpuChatEngine:
                 return {
                     "content": prose,
                     "tool_calls": [],
+                    "finish_reason": finish_reason,
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": len(gen_ids),
+                }
+
+            if isinstance(self.runner, Qwen35GimmeNPURunner):
+                try:
+                    prompt = self.tokenizer.apply_chat_template(
+                        norm_msgs,
+                        tools=tools if tools else None,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=self.enable_thinking,
+                    )
+                except TypeError:
+                    prompt = self.tokenizer.apply_chat_template(
+                        norm_msgs,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                prompt_ids = self.tokenizer.encode(prompt, add_special_tokens=False)
+                if temperature <= 1e-4:
+                    gen_ids, gstats = self.runner.generate_greedy(
+                        prompt_ids,
+                        max_new_tokens=max_new,
+                        eos_token_ids=self.stop_ids or {248044, 248046},
+                        return_stats=True,
+                        on_token=(lambda step, _t: on_progress() if (on_progress and step % 4 == 0) else None),
+                    )
+                    finish_reason = "length" if len(gen_ids) >= max_new else "stop"
+                    decoded = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
+                    prose, tool_calls = parse_dory_output(decoded, tools=tools)
+                    if tool_calls:
+                        finish_reason = "tool_calls"
+                    print(
+                        f"[npu-server] qwen35-gimme ({gstats.arm} {gstats.num_visits}v) done: "
+                        f"prompt={gstats.prompt_tokens} tok ({gstats.prefill_s:.2f}s, {gstats.prefill_tps:.1f} tok/s), "
+                        f"gen={gstats.generated_tokens} tok ({gstats.decode_s:.2f}s, {gstats.decode_tps:.2f} tok/s), "
+                        f"npu_dispatches=+{gstats.npu_dispatches}",
+                        flush=True,
+                    )
+                    return {
+                        "content": prose,
+                        "tool_calls": tool_calls,
+                        "finish_reason": finish_reason,
+                        "prompt_tokens": gstats.prompt_tokens,
+                        "completion_tokens": gstats.generated_tokens,
+                    }
+                # Sampling path
+                cache = self.runner.allocate_cache()
+                t0 = time.perf_counter()
+                logits = None
+                for start in range(0, len(prompt_ids), 512):
+                    if on_progress:
+                        on_progress()
+                    ids_t = torch.tensor([prompt_ids[start : start + 512]], dtype=torch.long)
+                    is_last = (start + 512) >= len(prompt_ids)
+                    if is_last:
+                        logits = self.runner.forward(ids_t, cache=cache, pos_offset=start, logits_to_keep=1)
+                    else:
+                        self.runner.forward_hidden(ids_t, cache=cache, pos_offset=start)
+                assert logits is not None
+                gen_ids = []
+                next_tok = self._sample_token(logits[0, -1], temperature, top_p)
+                finish_reason = "length"
+                for step in range(max_new):
+                    if next_tok in self.stop_ids:
+                        finish_reason = "stop"
+                        break
+                    gen_ids.append(next_tok)
+                    if step + 1 >= max_new:
+                        break
+                    tok_t = torch.tensor([[next_tok]], dtype=torch.long)
+                    logits = self.runner.forward(tok_t, cache=cache, logits_to_keep=1)
+                    next_tok = self._sample_token(logits[0, -1], temperature, top_p)
+                decoded = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
+                prose, tool_calls = parse_dory_output(decoded, tools=tools)
+                if tool_calls:
+                    finish_reason = "tool_calls"
+                return {
+                    "content": prose,
+                    "tool_calls": tool_calls,
                     "finish_reason": finish_reason,
                     "prompt_tokens": len(prompt_ids),
                     "completion_tokens": len(gen_ids),
@@ -464,6 +551,7 @@ def make_handler(engine: NpuChatEngine):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Encoding", "identity")
             self.end_headers()
             self.wfile.write(body)
 
@@ -490,6 +578,38 @@ def make_handler(engine: NpuChatEngine):
 
         def do_POST(self) -> None:
             path = self.path.rstrip("/")
+            if path in ("/tokenize", "/v1/tokenize"):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                req = json.loads(raw.decode("utf-8"))
+                msgs = req.get("messages")
+                if isinstance(engine.runner, BasilNPURunner):
+                    norm_msgs = _normalize_messages_for_template(
+                        msgs if msgs else [{"role": "user", "content": str(req.get("content") or req.get("prompt") or "")}]
+                    )
+                    align_blk = engine.runner.block_size if engine.runner.align_prompt_to_block else None
+                    ids = engine.runner.tokenizer.format_messages(
+                        norm_msgs, think=engine.enable_thinking, align_block=align_blk
+                    )
+                else:
+                    if msgs:
+                        norm_msgs = _normalize_messages_for_template(msgs)
+                        try:
+                            txt = engine.tokenizer.apply_chat_template(
+                                norm_msgs,
+                                tokenize=False,
+                                add_generation_prompt=True,
+                                enable_thinking=engine.enable_thinking,
+                            )
+                        except Exception:
+                            txt = engine.tokenizer.apply_chat_template(
+                                norm_msgs, tokenize=False, add_generation_prompt=True
+                            )
+                    else:
+                        txt = str(req.get("content") or req.get("prompt") or "")
+                    ids = engine.tokenizer.encode(txt, add_special_tokens=False)
+                self._send_json(200, {"count": len(ids), "tokens": ids, "model": engine.model_id})
+                return
             if path in ("/v1/embeddings", "/embeddings"):
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length)

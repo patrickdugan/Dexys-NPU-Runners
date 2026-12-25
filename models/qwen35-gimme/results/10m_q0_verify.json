@@ -1,0 +1,45 @@
+{
+  "model": "qwen-gimme-10m-q0-npu",
+  "arm": "Q0",
+  "num_visits": 24,
+  "prompt_tokens": 40,
+  "parity": {
+    "cos_fp32_ref_vs_q4_cpu": 0.969853,
+    "cos_fp32_ref_vs_xdna2_npu": 0.967794,
+    "cos_q4_cpu_vs_xdna2_npu": 0.999267,
+    "cos_step1_fp32_ref_vs_q4_cpu": 0.981251,
+    "cos_step1_fp32_ref_vs_xdna2_npu": 0.979082,
+    "cos_step1_q4_cpu_vs_xdna2_npu": 0.99926,
+    "chunked_prefill_cache_cos": 0.99995,
+    "chunked_prefill_cache_max_abs_diff": 0.10509,
+    "single_step_decode_cache_cos": 0.999963,
+    "single_step_decode_cache_max_abs_diff": 0.119318,
+    "ref_top1_id": 18,
+    "cpu_q4_top1_id": 18,
+    "npu_top1_id": 18,
+    "ref_step1_top1_id": 24,
+    "npu_step1_top1_id": 24,
+    "top1_match_step0": true,
+    "top1_match_step1": true
+  },
+  "math_sample": {
+    "prompt": "What is 17 * 23? Answer with the integer only.",
+    "output": "391",
+    "prefill_tps": 152.86,
+    "decode_tps": 9.4,
+    "generated_tokens": 3,
+    "npu_dispatches": 416
+  },
+  "bench_64tok": {
+    "prompt_tokens": 26,
+    "generated_tokens": 64,
+    "prefill_s": 0.248,
+    "prefill_tps": 104.66,
+    "decode_s": 6.183,
+    "decode_tps": 10.35,
+    "npu_dispatches": 6656,
+    "output_head": "To explain why the binary search algorithm runs in O(log n) time, we need to understand the structure of the algorithm and the properties of the data it operates on. Let's break it down step by step.\n"
+  },
+  "total_npu_mm_calls": 7280,
+  "gpu_vram_mib": 0
+}

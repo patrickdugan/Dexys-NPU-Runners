@@ -1,0 +1,45 @@
+{
+  "model": "qwen-gimme-60m-q2-ord-npu",
+  "arm": "Q2",
+  "num_visits": 44,
+  "prompt_tokens": 40,
+  "parity": {
+    "cos_fp32_ref_vs_q4_cpu": 0.955055,
+    "cos_fp32_ref_vs_xdna2_npu": 0.94903,
+    "cos_q4_cpu_vs_xdna2_npu": 0.998587,
+    "cos_step1_fp32_ref_vs_q4_cpu": 0.978377,
+    "cos_step1_fp32_ref_vs_xdna2_npu": 0.978052,
+    "cos_step1_q4_cpu_vs_xdna2_npu": 0.999421,
+    "chunked_prefill_cache_cos": 0.999956,
+    "chunked_prefill_cache_max_abs_diff": 0.091047,
+    "single_step_decode_cache_cos": 0.999977,
+    "single_step_decode_cache_max_abs_diff": 0.086426,
+    "ref_top1_id": 18,
+    "cpu_q4_top1_id": 18,
+    "npu_top1_id": 18,
+    "ref_step1_top1_id": 24,
+    "npu_step1_top1_id": 24,
+    "top1_match_step0": true,
+    "top1_match_step1": true
+  },
+  "math_sample": {
+    "prompt": "What is 17 * 23? Answer with the integer only.",
+    "output": "391\u4e2d\u95f4",
+    "prefill_tps": 100.47,
+    "decode_tps": 7.27,
+    "generated_tokens": 4,
+    "npu_dispatches": 920
+  },
+  "bench_64tok": {
+    "prompt_tokens": 26,
+    "generated_tokens": 64,
+    "prefill_s": 0.387,
+    "prefill_tps": 67.27,
+    "decode_s": 9.435,
+    "decode_tps": 6.78,
+    "npu_dispatches": 11776,
+    "output_head": "Binary search is an efficient algorithm for finding an element in ofse. The algorithm works by dividing the search space into two equal 2024. The number of comparisons 1),. The algorithm is a good cho"
+  },
+  "total_npu_mm_calls": 13064,
+  "gpu_vram_mib": 0
+}

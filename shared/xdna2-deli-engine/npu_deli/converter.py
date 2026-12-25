@@ -284,6 +284,18 @@ MODEL_SPECS = {
             "tokenizer_config.json",
         ],
     },
+    "qwen35-gimme": {
+        "repo_id": "Qwen/Qwen3.5-0.8B",
+        "dir_name": "qwen-gimme-60m-q2-ord-npu",
+        "arch": "qwen35_gimme",
+        "meta_files": [
+            "config.json",
+            "checkpoint_manifest.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+        ],
+    },
 }
 
 

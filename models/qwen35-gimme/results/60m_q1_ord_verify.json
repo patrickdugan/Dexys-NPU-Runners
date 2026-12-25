@@ -1,0 +1,45 @@
+{
+  "model": "qwen-gimme-60m-q1-ord-npu",
+  "arm": "Q1",
+  "num_visits": 44,
+  "prompt_tokens": 40,
+  "parity": {
+    "cos_fp32_ref_vs_q4_cpu": 0.956218,
+    "cos_fp32_ref_vs_xdna2_npu": 0.95506,
+    "cos_q4_cpu_vs_xdna2_npu": 0.999167,
+    "cos_step1_fp32_ref_vs_q4_cpu": 0.98248,
+    "cos_step1_fp32_ref_vs_xdna2_npu": 0.971547,
+    "cos_step1_q4_cpu_vs_xdna2_npu": 0.987249,
+    "chunked_prefill_cache_cos": 0.999958,
+    "chunked_prefill_cache_max_abs_diff": 0.102914,
+    "single_step_decode_cache_cos": 0.999975,
+    "single_step_decode_cache_max_abs_diff": 0.097503,
+    "ref_top1_id": 18,
+    "cpu_q4_top1_id": 18,
+    "npu_top1_id": 18,
+    "ref_step1_top1_id": 24,
+    "npu_step1_top1_id": 23,
+    "top1_match_step0": true,
+    "top1_match_step1": false
+  },
+  "math_sample": {
+    "prompt": "What is 17 * 23? Answer with the integer only.",
+    "output": "3\u6027\uff0c17 * 23 = 306",
+    "prefill_tps": 82.81,
+    "decode_tps": 6.1,
+    "generated_tokens": 14,
+    "npu_dispatches": 2760
+  },
+  "bench_64tok": {
+    "prompt_tokens": 26,
+    "generated_tokens": 64,
+    "prefill_s": 0.413,
+    "prefill_tps": 62.98,
+    "decode_s": 10.388,
+    "decode_tps": 6.16,
+    "npu_dispatches": 11776,
+    "output_head": "Binary search is an efficient algorithm for finding a specific element in a sorted array. It works by repeatedly dividing the array into two halves and checking each half for the presence of the targe"
+  },
+  "total_npu_mm_calls": 14904,
+  "gpu_vram_mib": 0
+}
